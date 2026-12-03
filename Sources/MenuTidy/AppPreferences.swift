@@ -64,7 +64,7 @@ final class AppPreferences: ObservableObject {
         var locale: Locale { Locale(identifier: rawValue) }
     }
 
-    static let shared = AppPreferences()
+    static let shared = AppPreferences(defaults: AppPreferences.sharedDefaults())
     static let didChangeNotification = Notification.Name("MenuTidyAppPreferencesDidChange")
 
     @Published var theme: Theme {
@@ -91,6 +91,11 @@ final class AppPreferences: ObservableObject {
         systemColorScheme = Self.currentSystemColorScheme()
         theme = Theme(rawValue: defaults.string(forKey: Self.themeKey) ?? "system") ?? .system
         language = Language(rawValue: defaults.string(forKey: Self.languageKey) ?? "zh-Hans") ?? .chinese
+    }
+
+    private static func sharedDefaults() -> UserDefaults {
+        guard Bundle.main.bundleIdentifier == "dev.hdh.MenuTidy.preview" else { return .standard }
+        return UserDefaults(suiteName: "dev.hdh.MenuTidy.preview.preferences.\(UUID().uuidString)") ?? UserDefaults()
     }
 
     var locale: Locale { language.locale }

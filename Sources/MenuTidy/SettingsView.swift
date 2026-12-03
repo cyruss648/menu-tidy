@@ -433,7 +433,8 @@ struct SettingsView: View {
                 Divider()
                 Button(copy("权限与设置…")) { presentation.page = .settings }
             } label: {
-                Image(systemName: "ellipsis.circle")
+                Label(copy("更多图标操作"), systemImage: "ellipsis.circle")
+                    .labelStyle(.iconOnly)
             }
             .menuStyle(.borderlessButton).fixedSize()
             .accessibilityLabel(copy("更多图标操作"))
@@ -540,7 +541,7 @@ struct SettingsView: View {
                 } else if !pending && (message != nil || needsConfirmation) && item.canMove {
                     Button(retryTitle) { model.retryTrayPlacement(id: item.id) }
                         .disabled(trayControlsDisabled)
-                        .accessibilityLabel("\(retryTitle)\(item.name)")
+                        .accessibilityLabel("\(retryTitle) \(item.name)")
                         .help(message ?? copy("应用并确认此前保存的选择。"))
                 }
             }
@@ -1006,11 +1007,19 @@ struct SettingsView: View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 18) {
                 if model.isArranging { arrangementNotice }
+                settingsSectionHeader(
+                    title: copy("访问权限"),
+                    subtitle: copy("管理菜单栏图标需要以下权限；屏幕录制只用于改善托盘图标外观。")
+                )
                 permissionCard(compact: false)
                 if model.usesNativeVisibility { nativeVisibilityAccessCard(compact: false) }
                 if model.nativeSystemVisibilityAccessNeeded { nativeSystemVisibilityAccessCard }
                 if showsPositionAccessCard { menuBarPositionAccessCard(compact: false) }
                 screenCapturePermissionCard
+                settingsSectionHeader(
+                    title: copy("界面与行为"),
+                    subtitle: copy("主题、语言和自动化设置会立即生效，并在下次启动后保留。")
+                )
                 appearanceCard
                 VStack(alignment: .leading, spacing: 10) {
                     Text(copy("使用偏好")).font(.system(size: 13, weight: .semibold))
@@ -1021,6 +1030,18 @@ struct SettingsView: View {
             }
             .padding(20)
         }
+    }
+
+    private func settingsSectionHeader(title: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 14, weight: .semibold))
+            Text(subtitle)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 2)
     }
 
     private var appearanceCard: some View {
@@ -1108,7 +1129,11 @@ struct SettingsView: View {
                         .buttonStyle(.borderedProminent)
                 }
                 Button(copy("打开系统设置")) { model.openAccessibilitySettings() }
+                    .accessibilityLabel(copy("打开辅助功能系统设置"))
+                    .help(copy("打开辅助功能系统设置"))
                 Button(copy("重新检测")) { model.recheckPermissions() }
+                    .accessibilityLabel(copy("重新检测辅助功能授权"))
+                    .help(copy("重新检测辅助功能授权"))
                 Spacer(minLength: 0)
                 if compact {
                     Button(copy("权限说明与设置")) { presentation.page = .settings }.buttonStyle(.link)
@@ -1289,8 +1314,11 @@ struct SettingsView: View {
                         .buttonStyle(.borderedProminent)
                 }
                 Button(copy("打开系统设置")) { model.openScreenCaptureSettings() }
+                    .accessibilityLabel(copy("打开屏幕录制系统设置"))
                     .help(copy("打开屏幕录制权限设置，选择当前安装的 Menu Tidy。"))
                 Button(copy("重新检测")) { model.refreshPermissions() }
+                    .accessibilityLabel(copy("重新检测屏幕录制权限"))
+                    .help(copy("重新检测屏幕录制权限"))
                 Button(copy("查看原始图像状态")) {
                     model.refreshIconImageDiagnostics()
                     showsImageDiagnostics = true
@@ -1467,11 +1495,11 @@ private struct SettingsCardStyle: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .background(MenuTidyPalette.card(for: colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(MenuTidyPalette.card(for: colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(MenuTidyPalette.border(for: colorScheme), lineWidth: 1)
             }
-            .shadow(color: MenuTidyPalette.shadow(for: colorScheme), radius: 7, y: 3)
+            .shadow(color: MenuTidyPalette.shadow(for: colorScheme), radius: 3, y: 1)
     }
 }

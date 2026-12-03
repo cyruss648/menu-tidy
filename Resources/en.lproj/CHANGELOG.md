@@ -4,6 +4,15 @@ English summaries of the bundled release history. Full implementation details an
 
 ## [Unreleased]
 
+## [0.7.35] - 2026-12-03
+
+- Hardened startup, menu-bar position transactions, native visibility recovery, system-module recovery, localized messages, and update links so malformed input or persistence failures do not crash the process.
+- Added stricter validation for native menu-bar visibility data and designated-requirement comparison before installation replacement. A signing identity change now leaves the current installation in place instead of silently causing a new Accessibility authorization requirement.
+- Restructured the permissions and settings page with clearer hierarchy, accessibility labels, help text, and batch-action explanations for permission, pending, and failure states.
+- Isolated UI Preview preferences and added safe fallbacks, covering Chinese and English, light and dark appearances, pending, failed, offline, system-managed, and missing-Accessibility-permission states.
+
+Verification: the local full gate passed 114 Python tests, 541 MenuTidyCore tests, 215 MenuTidyApp tests, and a warnings-as-errors build. The arm64 local candidate, installed application, and isolated UI Preview passed signing, installation-continuity, and interface checks. Packages use the project's self-signed release identity and are not Apple-notarized.
+
 ## [0.7.34] - 2026-11-26
 
 - Fixed the macOS 27 case where native hidden assessment became ineffective again after the menu bar finished rebuilding following a display switch. After the recovery scan, Menu Tidy keeps a bounded 4 / 8 / 16-second stabilization window and rebuilds the confirmed hidden assessment without depending on an AX inventory that may already be stale.

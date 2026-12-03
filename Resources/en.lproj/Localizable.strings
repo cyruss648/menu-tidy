@@ -14,6 +14,10 @@
 "关闭窗口" = "Close Window";
 "托盘图标" = "Tray Icons";
 "权限与设置" = "Permissions & Settings";
+"访问权限" = "Access Permissions";
+"管理菜单栏图标需要以下权限；屏幕录制只用于改善托盘图标外观。" = "The permissions below manage menu bar icons. Screen Recording only improves the tray icon appearance.";
+"界面与行为" = "Interface & Behavior";
+"主题、语言和自动化设置会立即生效，并在下次启动后保留。" = "Theme, language, and automation settings apply immediately and persist across launches.";
 "跟随系统" = "System";
 "浅色" = "Light";
 "深色" = "Dark";
@@ -39,6 +43,10 @@
 "先允许 Menu Tidy 整理菜单栏" = "Allow Menu Tidy to organize the menu bar";
 "打开系统设置" = "Open System Settings";
 "重新检测" = "Check Again";
+"打开辅助功能系统设置" = "Open Accessibility Settings";
+"重新检测辅助功能授权" = "Recheck Accessibility Permission";
+"打开屏幕录制系统设置" = "Open Screen Recording Settings";
+"重新检测屏幕录制权限" = "Recheck Screen Recording Permission";
 "应用全部待处理" = "Apply Pending";
 "重试失败项" = "Retry Failed";
 "软件更新" = "Software Updates";

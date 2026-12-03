@@ -50,7 +50,11 @@ public enum NativeMenuBarVisibilityCodec {
 
         public func isAllowed(bundleIdentifier: String) throws -> Bool {
             let index = try targetIndex(bundleIdentifier)
-            return (pairs[index].record["isAllowed"] as! NSNumber).boolValue
+            guard let allowed = pairs[index].record["isAllowed"] as? NSNumber,
+                  CFGetTypeID(allowed) == CFBooleanGetTypeID() else {
+                throw Failure.malformed
+            }
+            return allowed.boolValue
         }
 
         /// nil means no write and no ownership. In particular, an existing
@@ -58,7 +62,11 @@ public enum NativeMenuBarVisibilityCodec {
         public func settingAllowed(_ allowed: Bool, bundleIdentifier: String) throws -> Change? {
             let index = try targetIndex(bundleIdentifier)
             let original = pairs[index].record
-            guard (original["isAllowed"] as! NSNumber).boolValue != allowed else { return nil }
+            guard let currentAllowed = original["isAllowed"] as? NSNumber,
+                  CFGetTypeID(currentAllowed) == CFBooleanGetTypeID() else {
+                throw Failure.malformed
+            }
+            guard currentAllowed.boolValue != allowed else { return nil }
             var written = original
             written["isAllowed"] = NSNumber(value: allowed)
             var next = pairs
@@ -115,7 +123,7 @@ public enum NativeMenuBarVisibilityCodec {
             // parent bundle, display name, path prefix or hard-coded app alias.
             let candidates = pairs.indices.filter { index in
                 if equal(pairs[index].location, location) { return true }
-                let locations = pairs[index].record["menuItemLocations"] as! [Any]
+                guard let locations = pairs[index].record["menuItemLocations"] as? [Any] else { return false }
                 return locations.contains { equal($0, location) }
             }
             guard !candidates.isEmpty else { throw Failure.missingTarget }

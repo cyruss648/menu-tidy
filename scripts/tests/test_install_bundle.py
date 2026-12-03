@@ -16,6 +16,11 @@ SPEC = importlib.util.spec_from_file_location("install_bundle", SCRIPTS / "insta
 INSTALL = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(INSTALL)
 
+DESIGNATED_REQUIREMENT = (
+    'designated => identifier "dev.hdh.MenuTidy" and '
+    'certificate leaf = H"' + "A" * 40 + '"'
+)
+
 
 def make_app(parent, version):
     app = parent / "Menu Tidy.app"
@@ -44,6 +49,8 @@ class BundleInstallationTests(unittest.TestCase):
         (self.target / "Contents/Resources/removed.txt").write_text("old resource")
         self.processes = patch.object(INSTALL, "ensure_not_running").start()
         self.verify = patch.object(INSTALL, "verify_bundle", side_effect=INSTALL.validate_bundle).start()
+        self.requirement = patch.object(
+            INSTALL, "designated_requirement", return_value=DESIGNATED_REQUIREMENT).start()
         self.copy = patch.object(INSTALL, "copy_bundle",
                                  side_effect=lambda source, destination: shutil.copytree(
                                      source, destination, symlinks=True)).start()
@@ -59,6 +66,31 @@ class BundleInstallationTests(unittest.TestCase):
 
     def assert_no_transaction(self):
         self.assertEqual(list(self.parent.glob(".MenuTidy-install-*")), [])
+
+    def test_matching_designated_requirement_allows_replacement(self):
+        target, backup = self.install()
+        self.assertEqual(target, self.target)
+        self.assertEqual((target / "Contents/MacOS/MenuTidy").read_text(), "2")
+        self.assertTrue(backup.exists())
+        self.assertEqual(self.requirement.call_count, 2)
+
+    def test_different_designated_requirement_rejects_replacement(self):
+        self.requirement.side_effect = [
+            DESIGNATED_REQUIREMENT,
+            DESIGNATED_REQUIREMENT.replace("A" * 40, "B" * 40),
+        ]
+        with self.assertRaisesRegex(INSTALL.InstallationError, "签名身份与现有应用不同"):
+            self.install()
+        self.assert_original()
+        self.assertFalse(self.backups.exists())
+        self.assert_no_transaction()
+
+    def test_fresh_install_does_not_require_existing_requirement(self):
+        shutil.rmtree(self.target)
+        target, backup = self.install()
+        self.assertEqual(target, self.parent / "Menu Tidy.app")
+        self.assertIsNone(backup)
+        self.assertEqual(self.requirement.call_count, 1)
 
     def test_complete_replacement_removes_retired_resources_and_retains_backup(self):
         (self.source / "Contents/Resources/current.txt").write_text("current")
@@ -216,6 +248,19 @@ class BundleInstallationTests(unittest.TestCase):
 
 
 class NativeInstallerCommandTests(unittest.TestCase):
+    def test_designated_requirement_reads_codesign_diagnostics(self):
+        requirement = (
+            'designated => identifier "dev.hdh.MenuTidy" and '
+            'certificate leaf = H"' + "C" * 40 + '"'
+        )
+        result = subprocess.CompletedProcess(
+            ["codesign"], 0, stdout="", stderr=(
+                "Executable=/fixture/Menu Tidy.app/Contents/MacOS/MenuTidy\n"
+                f"# {requirement}\n"))
+        with patch.object(INSTALL.subprocess, "run", return_value=result):
+            self.assertEqual(INSTALL.designated_requirement(Path("/fixture/Menu Tidy.app")),
+                             requirement)
+
     def test_verification_checks_nested_code_and_strict_resources(self):
         with patch.object(INSTALL, "validate_bundle"), patch.object(INSTALL, "run") as run:
             INSTALL.verify_bundle(Path("/fixture/Menu Tidy.app"))
@@ -245,7 +290,8 @@ class NativeInstallerCommandTests(unittest.TestCase):
                 subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(app)],
                                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 INSTALL.verify_bundle(app)
-            with patch.object(INSTALL, "ensure_not_running"):
+            with patch.object(INSTALL, "ensure_not_running"), patch.object(
+                    INSTALL, "designated_requirement", return_value=DESIGNATED_REQUIREMENT):
                 installed, backup = INSTALL.install(source, target.parent, root / "Backups")
             self.assertFalse(removed.exists())
             self.assertTrue((backup / "Contents/Resources/retired-sealed-resource.txt").exists())

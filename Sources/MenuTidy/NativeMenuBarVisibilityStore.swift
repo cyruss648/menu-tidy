@@ -87,8 +87,9 @@ final class NativeMenuBarVisibilityStore {
             initialJournalWasUnreadable = false
             pendingRecoveryIssue = nil
         } catch {
-            pendingRecoveryIssue = LocalizedMessage("菜单栏恢复记录仍无法安全重新载入；已保留当前记录且未改变系统设置。请检查 Transactions/NativeVisibility.plist 后重试。")
-            throw failure(pendingRecoveryIssue!)
+            let issue = LocalizedMessage("菜单栏恢复记录仍无法安全重新载入；已保留当前记录且未改变系统设置。请检查 Transactions/NativeVisibility.plist 后重试。")
+            pendingRecoveryIssue = issue
+            throw failure(issue)
         }
     }
 
@@ -343,8 +344,9 @@ final class NativeMenuBarVisibilityStore {
             try saveJournalData(data)
             entries = next
         } catch {
-            pendingRecoveryIssue = LocalizedMessage("菜单栏恢复记录未能安全保存，已停止后续写入；请保留 Transactions/NativeVisibility.plist 并重新启动恢复。")
-            throw failure(pendingRecoveryIssue!)
+            let issue = LocalizedMessage("菜单栏恢复记录未能安全保存，已停止后续写入；请保留 Transactions/NativeVisibility.plist 并重新启动恢复。")
+            pendingRecoveryIssue = issue
+            throw failure(issue)
         }
     }
 

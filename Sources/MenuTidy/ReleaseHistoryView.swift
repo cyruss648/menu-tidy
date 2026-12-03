@@ -3,9 +3,9 @@ import SwiftUI
 
 /// Explicit browser destinations; opening history itself never contacts GitHub.
 enum ProjectLinks {
-    static let releases = URL(string: "https://github.com/cyruss648/menu-tidy/releases")!
-    static let issues = URL(string: "https://github.com/cyruss648/menu-tidy/issues")!
-    static let changelog = URL(string: "https://github.com/cyruss648/menu-tidy/blob/main/CHANGELOG.md")!
+    static let releases = URL(string: "https://github.com/cyruss648/menu-tidy/releases")
+    static let issues = URL(string: "https://github.com/cyruss648/menu-tidy/issues")
+    static let changelog = URL(string: "https://github.com/cyruss648/menu-tidy/blob/main/CHANGELOG.md")
 }
 
 struct ReleaseHistoryView: View {
@@ -49,8 +49,12 @@ struct ReleaseHistoryView: View {
                 Text(copy("最新发布与完整历史记录可在 GitHub 查看。"))
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Link(copy("完整日志 ↗"), destination: ProjectLinks.changelog)
-                Link(copy("GitHub 发布 ↗"), destination: ProjectLinks.releases)
+                if let changelog = ProjectLinks.changelog {
+                    Link(copy("完整日志 ↗"), destination: changelog)
+                }
+                if let releases = ProjectLinks.releases {
+                    Link(copy("GitHub 发布 ↗"), destination: releases)
+                }
             }
             .font(.callout)
             .padding(20)

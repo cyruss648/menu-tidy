@@ -53,7 +53,7 @@ enum MenuTidyApp {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     private let lifecycleLogger = Logger(subsystem: "dev.hdh.MenuTidy", category: "Lifecycle")
-    private var model: MenuTidyModel!
+    private var model: MenuTidyModel?
     private(set) var updates: UpdateController?
     private var settingsWindow: NSWindow?
     // A minimized or hidden window is still open and must keep its Dock entry.
@@ -77,7 +77,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NSApp.terminate(nil)
             return
         }
-        model = MenuTidyModel()
+        let model = MenuTidyModel()
+        self.model = model
         updates = UpdateController(model: model, enabled: !CommandLine.arguments.contains("--demo-items") && !model.isUIPreview)
         configureMainMenu()
         preferencesObserver = NotificationCenter.default.addObserver(
@@ -106,7 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func showSettings(refreshItems: Bool = true) {
-        guard model != nil, let updates else { return }
+        guard let model, let updates else { return }
         settingsReleaseTask?.cancel()
         settingsReleaseTask = nil
         logLifecycle("showSettingsRequested")
@@ -142,7 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
+        guard let model, let window = notification.object as? NSWindow, window === settingsWindow else { return }
         settingsWindowIsOpen = false
         model.settingsVisible = false
         let accepted = NSApp.setActivationPolicy(.accessory)
@@ -207,7 +208,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if terminationTask == nil {
                 terminationTask = Task { [weak self] in
                     guard let self else { sender.reply(toApplicationShouldTerminate: false); return }
-                    let canTerminate = await self.model.prepareForTermination()
+                    guard let model = self.model else {
+                        self.terminationTask = nil
+                        sender.reply(toApplicationShouldTerminate: true)
+                        return
+                    }
+                    let canTerminate = await model.prepareForTermination()
                     self.terminationTask = nil
                     if !canTerminate { self.updates?.installationTerminationWasCancelled() }
                     sender.reply(toApplicationShouldTerminate: canTerminate)
@@ -271,7 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func applyWindowAppearance() {
-        guard let settingsWindow else { return }
+        guard let model, let settingsWindow else { return }
         settingsWindow.title = model.isUIPreview
             ? appPreferences.localized("Menu Tidy · 独立交互预览（模拟数据）")
             : appPreferences.localized("Menu Tidy · 菜单栏整理")

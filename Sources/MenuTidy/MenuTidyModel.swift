@@ -70,6 +70,10 @@ final class MenuTidyModel: ObservableObject {
     private static let diagnosticLogger = Logger(subsystem: "dev.hdh.MenuTidy", category: "Management")
     private static let ownAnchorIdentifiers = ["menu-tidy-toggle", "menu-tidy-divider", "menu-tidy-always-divider"]
 
+    private static func defaults(suiteName: String) -> UserDefaults {
+        UserDefaults(suiteName: suiteName) ?? .standard
+    }
+
     static func nativeStartupRecoveryShouldScan(attempt: Int,
                                                 scanPending: Bool,
                                                 retryCount: Int) -> Bool {
@@ -848,8 +852,10 @@ final class MenuTidyModel: ObservableObject {
     private init(defaults suppliedDefaults: UserDefaults?, testingEnvironment: MenuTidyTestEnvironment?) {
         self.testingEnvironment = testingEnvironment
         defaults = suppliedDefaults ?? (CommandLine.arguments.contains("--preview-ui")
-            ? UserDefaults(suiteName: "dev.hdh.MenuTidy.preview.\(UUID().uuidString)")!
-            : (CommandLine.arguments.contains("--demo-items") ? UserDefaults(suiteName: "dev.hdh.MenuTidy.demo")! : .standard))
+            ? MenuTidyModel.defaults(suiteName: "dev.hdh.MenuTidy.preview.\(UUID().uuidString)")
+            : (CommandLine.arguments.contains("--demo-items")
+                ? MenuTidyModel.defaults(suiteName: "dev.hdh.MenuTidy.demo")
+                : .standard))
         defaults.register(defaults: ["autoCollapse": false, "autoCollapseDelay": 15.0, "startCollapsed": false,
             "startupApplyPending": true, "periodicApplyPending": true,
             "periodicApplyPendingInterval": PendingApplicationInterval.defaultValue, "shortcutEnabled": true])

@@ -86,10 +86,14 @@ struct UpdateSettingsView: View {
                     }
                     .help(copy("在应用内查看随当前版本附带的历史更新记录，离线也可阅读。"))
                     Spacer(minLength: 8)
-                    Link(copy("GitHub 发布 ↗"), destination: ProjectLinks.releases)
-                        .help(copy("在浏览器打开 GitHub，查看最新发布及安装包。"))
-                    Link(copy("反馈问题 ↗"), destination: ProjectLinks.issues)
-                        .help(copy("在浏览器打开 GitHub 问题反馈页面。"))
+                    if let releases = ProjectLinks.releases {
+                        Link(copy("GitHub 发布 ↗"), destination: releases)
+                            .help(copy("在浏览器打开 GitHub，查看最新发布及安装包。"))
+                    }
+                    if let issues = ProjectLinks.issues {
+                        Link(copy("反馈问题 ↗"), destination: issues)
+                            .help(copy("在浏览器打开 GitHub 问题反馈页面。"))
+                    }
                 }
                 .font(.system(size: 11))
                 .padding(.vertical, 13)

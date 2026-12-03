@@ -71,8 +71,9 @@ final class NativeSystemMenuBarVisibilityStore {
             initialJournalWasUnreadable = false
             pendingRecoveryIssue = nil
         } catch {
-            pendingRecoveryIssue = LocalizedMessage("系统图标恢复记录仍无法安全重新载入；未改变系统设置，请保留 Transactions/NativeSystemVisibility.plist 后重试。")
-            throw failure(pendingRecoveryIssue!)
+            let issue = LocalizedMessage("系统图标恢复记录仍无法安全重新载入；未改变系统设置，请保留 Transactions/NativeSystemVisibility.plist 后重试。")
+            pendingRecoveryIssue = issue
+            throw failure(issue)
         }
     }
 
@@ -261,8 +262,9 @@ final class NativeSystemMenuBarVisibilityStore {
             try journal.save(next.isEmpty ? nil : Ledger.encode(Array(next.values)))
             entries = next
         } catch {
-            pendingRecoveryIssue = LocalizedMessage("系统图标恢复记录未能安全保存，已停止后续写入；请保留 Transactions/NativeSystemVisibility.plist 后重试恢复。")
-            throw failure(pendingRecoveryIssue!)
+            let issue = LocalizedMessage("系统图标恢复记录未能安全保存，已停止后续写入；请保留 Transactions/NativeSystemVisibility.plist 后重试恢复。")
+            pendingRecoveryIssue = issue
+            throw failure(issue)
         }
     }
 

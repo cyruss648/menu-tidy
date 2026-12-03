@@ -3682,12 +3682,15 @@ actor MenuBarAccessibility {
             try requirePositionIdentifier(checked.source, expected: checked.binding.resolution.identity.accessibilityIdentifier,
                 retaining: checked.binding.identifierElement, id: handle.id)
             try checkChallengeDeadline(handle)
+            guard let controlWeight = positions[handle.controlKey] else {
+                throw MenuBarPositionBindingError(id: handle.id, reason: .invalidRequest)
+            }
             let observation = MenuBarPositionKeyResolution.Observation(attempt: attempt,
                 side: phase == .left ? .leftOfControl : .rightOfControl,
                 identity: checked.binding.resolution.identity,
                 sourceFrame: source.frame ?? .zero, controlFrame: control.frame ?? .zero,
                 sourceCenterHit: source.centerHit && sameBand, controlCenterHit: control.centerHit && sameBand,
-                completeSingleSource: true, controlWeight: positions[handle.controlKey]!,
+                completeSingleSource: true, controlWeight: controlWeight,
                 uptime: ProcessInfo.processInfo.systemUptime)
             try checked.binding.resolution.record(observation)
             positionKeyChallenges[handle.token] = checked.binding

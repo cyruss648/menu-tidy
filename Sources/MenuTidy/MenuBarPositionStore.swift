@@ -463,8 +463,9 @@ final class MenuBarPositionStore {
         active[transaction.id] = record
         do { try persistJournal(active) }
         catch {
-            recoveryJournalIssue = LocalizedMessage("位置事务日志未能持久保存，尚未写入系统位置；本次事务仍保留以便确认。")
-            throw failure(recoveryJournalIssue!, transaction: transaction)
+            let issue = LocalizedMessage("位置事务日志未能持久保存，尚未写入系统位置；本次事务仍保留以便确认。")
+            recoveryJournalIssue = issue
+            throw failure(issue, transaction: transaction)
         }
         do {
             // Journal I/O also precedes a final fresh merge. The durable entry
@@ -564,8 +565,9 @@ final class MenuBarPositionStore {
         remaining.removeValue(forKey: transaction.id)
         do { try persistJournal(remaining) }
         catch {
-            recoveryJournalIssue = LocalizedMessage("待恢复事务日志尚未完成清理；事务仍保留，请重新检测后确认。")
-            throw failure(recoveryJournalIssue!, transaction: transaction)
+            let issue = LocalizedMessage("待恢复事务日志尚未完成清理；事务仍保留，请重新检测后确认。")
+            recoveryJournalIssue = issue
+            throw failure(issue, transaction: transaction)
         }
         active = remaining
         recoveryJournalIssue = nil
@@ -606,8 +608,9 @@ final class MenuBarPositionStore {
             try persistHiddenLedger(data)
             hiddenRecords = records
         } catch {
-            hiddenLedgerRecoveryIssue = LocalizedMessage("持久隐藏记录尚未安全保存，已停止后续位置写入；请保留 HiddenItems.plist 并重新启动恢复。")
-            throw failure(hiddenLedgerRecoveryIssue!)
+            let issue = LocalizedMessage("持久隐藏记录尚未安全保存，已停止后续位置写入；请保留 HiddenItems.plist 并重新启动恢复。")
+            hiddenLedgerRecoveryIssue = issue
+            throw failure(issue)
         }
     }
 

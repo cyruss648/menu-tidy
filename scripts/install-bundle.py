@@ -55,6 +55,24 @@ def verify_bundle(app):
     run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)])
 
 
+def designated_requirement(app):
+    result = subprocess.run(
+        ["/usr/bin/codesign", "--display", "--requirements", "-", str(app)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    if result.returncode:
+        details = result.stderr.strip()
+        suffix = f"：{details}" if details else ""
+        raise InstallationError(f"无法读取应用签名身份{suffix}")
+    requirements = [
+        line.strip().removeprefix("# ").strip()
+        for line in (result.stdout + result.stderr).splitlines()
+        if line.strip().removeprefix("# ").strip().startswith("designated =>")
+    ]
+    if len(requirements) != 1:
+        raise InstallationError(f"应用签名缺少唯一的 designated requirement：{app}")
+    return requirements[0]
+
+
 def copy_bundle(source, destination):
     # Every destination is fresh. ditto must never merge into the installed app.
     if destination.exists() or destination.is_symlink():
@@ -111,6 +129,7 @@ def install(app, parent, backup_parent):
     with installation_lock(parent):
         ensure_not_running()
         original_identity = target_identity(target)
+        original_requirement = designated_requirement(target) if original_identity else None
         # A rename from here to the target always stays on the same filesystem.
         transaction = Path(tempfile.mkdtemp(prefix=".MenuTidy-install-", dir=parent))
         staged = transaction / APP_NAME
@@ -121,6 +140,12 @@ def install(app, parent, backup_parent):
         try:
             copy_bundle(app, staged)
             verify_bundle(staged)
+            staged_requirement = designated_requirement(staged)
+            if (original_requirement is not None
+                    and staged_requirement != original_requirement):
+                raise InstallationError(
+                    "待安装包的签名身份与现有应用不同。为避免 macOS 重新要求辅助功能权限，"
+                    "已停止替换；请使用与现有应用相同的证书重新构建。")
             staged_identity = file_identity(staged)
             if original_identity is not None:
                 backup_parent.mkdir(parents=True, exist_ok=True)
@@ -187,7 +212,7 @@ def main():
     print(f"Installed: {target}")
     if backup is not None:
         print(f"Backup: {backup}")
-    print("请从此路径打开应用并申请辅助功能权限。")
+    print("请从此路径打开应用。保持相同的代码签名身份通常会保留辅助功能权限。")
     return 0
 
 

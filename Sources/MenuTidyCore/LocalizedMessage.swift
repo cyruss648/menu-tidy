@@ -12,7 +12,9 @@ public struct LocalizedMessage: Hashable, Sendable, ExpressibleByStringLiteral, 
     }
 
     private let content: Content
-    private static let tokenExpression = try! NSRegularExpression(pattern: #"\{([0-9]+)\}"#)
+    private static let tokenExpression: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\{([0-9]+)\}"#
+    )
 
     public init(stringLiteral value: String) { content = .key(value, []) }
     public init(stringInterpolation: StringInterpolation) {
@@ -36,11 +38,13 @@ public struct LocalizedMessage: Hashable, Sendable, ExpressibleByStringLiteral, 
             return messages.map { $0.rendered(lookup: lookup) }.joined(separator: separator)
         case .key(let key, let arguments):
             let template = lookup(key)
+            guard let tokenExpression = Self.tokenExpression else { return template }
             // Replace tokens in the template exactly once. Interpolated app
             // names containing braces, percent signs or Chinese stay opaque.
             let source = template as NSString
             var result = template
-            for match in Self.tokenExpression.matches(in: template, range: NSRange(location: 0, length: source.length)).reversed() {
+            for match in tokenExpression.matches(in: template,
+                                                 range: NSRange(location: 0, length: source.length)).reversed() {
                 guard let index = Int(source.substring(with: match.range(at: 1))), arguments.indices.contains(index),
                       let range = Range(match.range, in: result) else { continue }
                 result.replaceSubrange(range, with: arguments[index].rendered(lookup: lookup))

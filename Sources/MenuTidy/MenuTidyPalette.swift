@@ -35,11 +35,11 @@ enum MenuTidyPalette {
 
     static func border(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
-            ? Color.white.opacity(0.12)
-            : Color(red: 0.30, green: 0.32, blue: 0.30).opacity(0.14)
+            ? Color.white.opacity(0.10)
+            : Color(red: 0.30, green: 0.32, blue: 0.30).opacity(0.12)
     }
 
     static func shadow(for colorScheme: ColorScheme) -> Color {
-        Color.black.opacity(colorScheme == .dark ? 0.20 : 0.045)
+        Color.black.opacity(colorScheme == .dark ? 0.10 : 0.028)
     }
 }
