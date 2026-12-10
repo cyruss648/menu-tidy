@@ -4,6 +4,13 @@ English summaries of the bundled release history. Full implementation details an
 
 ## [Unreleased]
 
+## [0.7.36] - 2026-12-10
+
+- Fixed a refresh that could remain stuck on “Reading icons…” with every item control disabled. Foreground refreshes now bound the wait for passive icon capture and pass the same operation deadline into the AX scan, so one incomplete system read cannot keep the interface busy indefinitely.
+- Added a deadline regression test proving the foreground operation deadline takes precedence over the scan budget.
+
+Verification: the local full gate passed 114 Python tests, 215 app tests, and a warnings-as-errors build. Packages use the project's self-signed release identity and are not Apple-notarized.
+
 ## [0.7.35] - 2026-12-03
 
 - Hardened startup, menu-bar position transactions, native visibility recovery, system-module recovery, localized messages, and update links so malformed input or persistence failures do not crash the process.

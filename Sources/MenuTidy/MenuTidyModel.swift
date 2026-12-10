@@ -815,6 +815,20 @@ final class MenuTidyModel: ObservableObject {
         }
     }
 
+    private func awaitPassiveCaptureBeforeOperation() async throws {
+        cancelPassiveIconCapture()
+        let now = ProcessInfo.processInfo.systemUptime
+        let deadline = operationState.active?.deadline ?? now + 5
+        while passiveIconCaptureTask != nil {
+            try Task.checkCancellation()
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                throw MenuTidyManagementError.operationTimedOut
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try checkOperationDeadline()
+    }
+
     func cancelCurrentOperation() {
         guard canCancelCurrentOperation, operationState.requestCancellation() else { return }
         trayPlacementQueue.cancelAllPending()
@@ -1870,7 +1884,7 @@ final class MenuTidyModel: ObservableObject {
                 self.scheduleMenuBarClientRecoveryIfNeeded()
             }
             do {
-                await self.passiveIconCaptureTask?.value
+                try await self.awaitPassiveCaptureBeforeOperation()
                 try self.checkImageRefreshCancellation()
                 try self.checkOperationDeadline()
                 if preparesIconInventory && !refreshesManagedIcons && !self.usesNativeVisibility {
@@ -3946,6 +3960,7 @@ final class MenuTidyModel: ObservableObject {
                 ownerReadFailures = testingEnvironment.ownerReadFailures
             } else {
                 newSnapshots = try await access.scan(owners: owners, menuBands: bands,
+                    operationDeadline: self.operationDeadline,
                 positions: usesNativeVisibility && !needsLegacyPositionRecovery ? [:] : ((try? positionStore.readPositions()) ?? [:]),
                 retainHiddenIDs: Set(nativeVisibilityEvidence.filter {
                     $0.value.group != .visible && self.ownerIsCurrent($0.value.identity)
@@ -4570,7 +4585,7 @@ final class MenuTidyModel: ObservableObject {
     private func prepareIconImages(for target: NativeVisibilityTarget? = nil) async throws -> Set<String> {
         defer { refreshIconImageDiagnostics() }
         cancelPassiveIconCapture()
-        await passiveIconCaptureTask?.value
+        try await awaitPassiveCaptureBeforeOperation()
         try Task.checkCancellation()
         // A native target is captured by direct screen-region requests after
         // its assessment assertion has been confirmed. ScreenCaptureKit's

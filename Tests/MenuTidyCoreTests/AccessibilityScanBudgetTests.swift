@@ -23,4 +23,13 @@ final class AccessibilityScanBudgetTests: XCTestCase {
         XCTAssertNil(AccessibilityScanBudget(startedAt: .infinity).timeout(at: 1))
         XCTAssertFalse(AccessibilityScanBudget(startedAt: 1).canPublish(at: .nan))
     }
+
+    func testForegroundOperationDeadlineStopsScanBeforeItsOwnBudget() {
+        let budget = AccessibilityScanBudget(startedAt: 100, operationDeadline: 101)
+        XCTAssertEqual(budget.timeout(at: 100.9) ?? 0, 0.1, accuracy: 0.0001)
+        XCTAssertNil(budget.timeout(at: 101))
+        XCTAssertFalse(budget.canPublish(at: 101))
+        XCTAssertTrue(budget.isExpired(at: 101))
+        XCTAssertFalse(AccessibilityScanBudget(startedAt: 100).isExpired(at: 101))
+    }
 }

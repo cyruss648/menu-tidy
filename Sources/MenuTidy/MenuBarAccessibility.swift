@@ -353,7 +353,8 @@ actor MenuBarAccessibility {
     private var scanRemoteWindowRoots: [pid_t: [AXUIElement]] = [:]
     private var scanApplicationMenuBarQueries: Set<pid_t> = []
     private var scanCanContinue: Bool {
-        scanReadBudget?.canPublish(at: ProcessInfo.processInfo.systemUptime, cancelled: Task.isCancelled) ?? true
+        guard let scanReadBudget else { return true }
+        return scanReadBudget.canPublish(at: ProcessInfo.processInfo.systemUptime, cancelled: Task.isCancelled)
     }
     private var positionCandidateBindings: [UUID: PositionCandidateBinding] = [:]
     private var systemModuleContinuity: [String: SystemModuleContinuitySeed] = [:]
@@ -361,6 +362,7 @@ actor MenuBarAccessibility {
     private var positionKeyChallenges: [UUID: PositionKeyChallengeBinding] = [:]
     private var validatedPositionKeys: [String: ValidatedPositionKey] = [:]
     private var menuBands: [CGRect] = []
+    private var operationDeadline: TimeInterval?
     private var cancellationRequested = false
     private var managementControlNeedsRecovery = false
     private var managementOverflowEntry: SystemOverflowControl?
@@ -404,7 +406,7 @@ actor MenuBarAccessibility {
         }
     }
 
-    func scan(owners: [MenuBarOwner], menuBands: [CGRect],
+    func scan(owners: [MenuBarOwner], menuBands: [CGRect], operationDeadline: TimeInterval? = nil,
               positions: [String: Double] = [:],
               retainHiddenIDs: Set<String> = [],
               hiddenApplicationBundles: Set<String> = [],
@@ -415,10 +417,16 @@ actor MenuBarAccessibility {
             throw MenuBarAccessError.permission
         }
         self.menuBands = menuBands
+        self.operationDeadline = operationDeadline
+        defer { self.operationDeadline = nil }
         scanHiddenApplicationBundles = hiddenApplicationBundles
-        scanReadBudget = AccessibilityScanBudget(startedAt: ProcessInfo.processInfo.systemUptime)
+        scanReadBudget = AccessibilityScanBudget(startedAt: ProcessInfo.processInfo.systemUptime,
+                                                  operationDeadline: operationDeadline)
         scanDisabledOwnerPIDs.removeAll(keepingCapacity: true)
         let scanStartedAt = ProcessInfo.processInfo.systemUptime
+        if scanReadBudget?.isExpired(at: scanStartedAt) == true {
+            throw MenuBarAccessError.scanTimedOut(scannedOwners: 0, totalOwners: owners.count, elapsed: 0)
+        }
         scanApplicationMenuBarRoots.removeAll(keepingCapacity: true)
         scanRemoteWindowRoots.removeAll(keepingCapacity: true)
         scanApplicationMenuBarQueries.removeAll(keepingCapacity: true)
@@ -444,6 +452,9 @@ actor MenuBarAccessibility {
         var scannedOwners = 0
         func scanTimeout() -> MenuBarAccessError {
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - scanStartedAt)
+            if scanReadBudget?.isExpired(at: ProcessInfo.processInfo.systemUptime) == true {
+                Self.logger.notice("scanDeadlineExceeded elapsed=\(elapsed, privacy: .public)")
+            }
             Self.logger.notice("scanTimedOut scannedOwners=\(scannedOwners) totalOwners=\(owners.count) elapsed=\(elapsed, privacy: .public)")
             return .scanTimedOut(scannedOwners: scannedOwners,
                                  totalOwners: owners.count,
@@ -5589,6 +5600,9 @@ actor MenuBarAccessibility {
     }
 
     private func copyAttribute(_ element: AXUIElement, _ name: String) -> (error: AXError, value: CFTypeRef?) {
+        if let operationDeadline, ProcessInfo.processInfo.systemUptime >= operationDeadline {
+            return (.cannotComplete, nil)
+        }
         if let budget = scanReadBudget {
             guard let timeout = budget.timeout(at: ProcessInfo.processInfo.systemUptime,
                                                cancelled: Task.isCancelled) else { return (.cannotComplete, nil) }
