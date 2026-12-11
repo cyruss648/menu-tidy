@@ -536,7 +536,7 @@
 "应用后台排序" = "Apply background arrangement";
 "应用暂未响应，当前显示状态尚未确认。选择已保留，可以重试。" = "The app has not responded; its visibility is unconfirmed. Your choice is preserved and can be retried.";
 "当前未读到菜单栏图标，可能已在应用内关闭。分类已保留，图标出现后会自动接回。" = "No menu bar icon is currently available. It may be disabled in the app. Your category is saved and will reconnect automatically when the icon appears.";
-"应用重新启动后，部分图标的原显示设置尚未恢复。恢复记录已保留，请点击“重试恢复”；不会自动反复重试。" = "Some previous visibility settings remain unrestored after restarting the app. Recovery records are preserved. Click \"Retry Recovery\"; retries will not run repeatedly in the background.";
+"应用重新启动后，{0} 的原显示设置尚未恢复（{1} 项）。恢复记录已保留，请点击“重试恢复”；不会自动反复重试。" = "Previous visibility settings for {0} remain unrestored after restarting the app ({1} item(s)). Recovery records are preserved. Click \"Retry Recovery\"; retries will not run repeatedly in the background.";
 "当前 macOS 未提供可用的原生菜单栏隐藏后端。选择已保留。" = "This macOS version does not provide a usable native menu bar hiding backend. Your choices are preserved.";
 "当前图标身份无法确认，选择未执行。请重新检测后再试。" = "The current icon identity is unconfirmed. The choice was not executed. Check again and retry.";
 "当前实际位置未确认；暂按本次运行中最近确认的分类显示。" = "The actual position is unconfirmed. Showing the most recently verified group from this session.";

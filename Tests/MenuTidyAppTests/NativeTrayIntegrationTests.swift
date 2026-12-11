@@ -367,9 +367,10 @@ final class NativeTrayIntegrationTests: XCTestCase {
         try XCTUnwrap(system.maintenanceTimer).fire()
         await model.waitForTestingOperations()
 
+        XCTAssertFalse(system.failNextNativeAssessmentActivation)
+        XCTAssertEqual(model.trayPlacementOutstandingCount, 0)
         XCTAssertEqual(system.hiddenBundles, [bundle])
         XCTAssertFalse(try XCTUnwrap(model.managementItems.first).isPending)
-        XCTAssertEqual(model.trayPlacementOutstandingCount, 0)
         XCTAssertNil(model.trayPlacementFailure(id: original.id))
         XCTAssertNotNil(system.maintenanceTimer)
         system.uptime = 202
@@ -397,6 +398,36 @@ final class NativeTrayIntegrationTests: XCTestCase {
         XCTAssertFalse(relaunched.items.contains { $0.bundleIdentifier == bundle })
         XCTAssertNil(try choices(defaults).group(bundle: bundle))
         XCTAssertEqual(try choices(defaults).group(bundle: other), .collapsible)
+    }
+
+    @MainActor
+    func testTransientAssessmentActivationFailureDoesNotBlockPendingVisibility() async throws {
+        let suite = "dev.hdh.MenuTidy.tests.native-assessment-retry.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "hasCompletedSetup")
+        defaults.set(false, forKey: "startupApplyPending")
+        defaults.set(false, forKey: "periodicApplyPending")
+        defaults.set(try JSONEncoder().encode(NativeTrayChoices(existing: [bundle: .collapsible])),
+            forKey: "nativeTrayChoices.v1")
+        let system = environment([rule("session:transient-assessment", .visible)])
+        system.failNextNativeAssessmentActivation = true
+        let model = MenuTidyModel(testing: system, defaults: defaults)
+        defer { model.stop() }
+
+        model.refreshMenuItems()
+        await model.waitForTestingOperations()
+        XCTAssertNil(model.positionRecoveryMessage)
+        XCTAssertTrue(model.trayPlacementSelectionAllowed)
+        XCTAssertTrue(model.nativeAssessmentActivationPending)
+        XCTAssertFalse(system.failNextNativeAssessmentActivation)
+        XCTAssertEqual(system.hiddenBundles, [bundle])
+
+        model.refreshMenuItems()
+        await model.waitForTestingOperations()
+        XCTAssertNil(model.positionRecoveryMessage)
+        XCTAssertTrue(model.nativeAssessmentActivationPending)
+        XCTAssertEqual(system.hiddenBundles, [bundle])
     }
 
 }

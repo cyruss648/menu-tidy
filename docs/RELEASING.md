@@ -2,7 +2,7 @@
 
 本次版本加固启动、持久化、安装连续性和权限设置体验，并提供独立 UI Preview 的隔离状态验证。回归覆盖与实机验收范围见[更新记录](../CHANGELOG.md)。
 
-Menu Tidy 当前源码版本为 **0.7.36（build 112）**。下面的流程只在对应 Actions 与 Release 实际完成后构成公开发布；本地候选验收不替代 GitHub 发布物安装验收。
+Menu Tidy 当前源码版本为 **0.7.37（build 113）**。下面的流程只在对应 Actions 与 Release 实际完成后构成公开发布；本地候选验收不替代 GitHub 发布物安装验收。
 
 普通提交和 Pull Request 会生成供检查的构建产物；只有推送与应用版本一致的 `v*` 标签，才会尝试创建 GitHub Release。**版本带预发布后缀时进入 preview，并标为 Prerelease；没有后缀时进入 stable。** 例如 `v0.6.0-beta.1` 不改变稳定版 Latest，`v0.6.0` 则作为稳定版发布并更新 Latest。不要用文案中的“预览版”代替实际版本后缀。
 

@@ -42,6 +42,10 @@ final class MenuTidyTestEnvironment {
     /// Models macOS 27's application-wide assessment result when MenuBarAgent
     /// has replaced the source AX node during a visibility transition.
     var nativeAssessmentAuthoritative = false
+    /// Injects one transient assessment-activation failure in the native
+    /// owner-recovery path to verify that later refreshes retry and apply
+    /// pending choices instead of latching a global recovery block.
+    var failNextNativeAssessmentActivation = false
     var displayAssessmentRefreshes = 0
     var displayAssessmentReleases = 0
     var displayAssessmentReleased = false

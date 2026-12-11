@@ -155,6 +155,9 @@ final class MenuTidyModel: ObservableObject {
     @Published private(set) var menuBarPositionAccessMessage: LocalizedMessage?
     @Published private(set) var positionRecoveryMessage: LocalizedMessage?
     @Published private(set) var isRecoveringPositions = false { didSet { rescheduleMaintenanceTimer() } }
+    /// A transient native-assessment activation failure stays retryable in the
+    /// background instead of latching a global placement block.
+    @Published private(set) var nativeAssessmentActivationPending = false
     @Published private(set) var isRefreshing = false { didSet { if isRefreshing { cancelPassiveIconCapture() }; rescheduleMaintenanceTimer() } }
     @Published private(set) var isReconnectingMenuBarClient = false
     @Published private(set) var isApplying = false { didSet { if isApplying { cancelPassiveIconCapture() }; rescheduleMaintenanceTimer() } }
@@ -6436,6 +6439,7 @@ private extension MenuTidyModel {
     func restoreDepartedNativeOwnersBeforeScan() async throws {
         guard usesNativeVisibility else { return }
         var failed = false
+        var failedTargets: [String] = []
         let targets = departedNativeTargetsReadyForRecovery()
         for target in targets {
             // External process lifetimes may change between two store writes.
@@ -6448,23 +6452,41 @@ private extension MenuTidyModel {
                 guard !nativeTargetIsManaged(target) else { throw MenuBarAccessError.rejected }
                 nativeOwnerRecoveries.complete(target: target)
                 removeNativeEvidence(target: target)
-                Self.diagnosticLogger.notice("nativeOwnerRecovery restored=true departedEpochConfirmed=true")
+                Self.diagnosticLogger.notice("nativeOwnerRecovery restored=true target=\(self.nativeTargetDescription(target), privacy: .public)")
             } catch {
                 nativeOwnerRecoveries.recordFailure(target: target)
                 failed = true
-                Self.diagnosticLogger.notice("nativeOwnerRecovery restored=false explicitRecoveryRequired=true")
+                failedTargets.append(nativeTargetDescription(target))
+                Self.diagnosticLogger.error("nativeOwnerRecovery restored=false target=\(self.nativeTargetDescription(target), privacy: .public) reason=\(error.localizedDescription, privacy: .public)")
             }
         }
-        if usesNativeAssessment {
-            do { try await nativeAssessmentStore.waitForPendingActivation() }
-            catch {
+        if testingEnvironment?.failNextNativeAssessmentActivation == true {
+            testingEnvironment?.failNextNativeAssessmentActivation = false
+            failed = true
+            failedTargets.append("assessment-activation")
+            nativeAssessmentActivationPending = true
+            Self.diagnosticLogger.error("nativeOwnerRecovery restored=false target=assessment-activation reason=injected test failure")
+        } else if usesNativeAssessment {
+            do {
+                try await nativeAssessmentStore.waitForPendingActivation()
+                nativeAssessmentActivationPending = false
+            } catch {
                 failed = true
-                Self.diagnosticLogger.notice("nativeOwnerRecovery restored=false explicitRecoveryRequired=true")
+                failedTargets.append("assessment-activation")
+                nativeAssessmentActivationPending = true
+                Self.diagnosticLogger.error("nativeOwnerRecovery restored=false target=assessment-activation reason=\(error.localizedDescription, privacy: .public)")
             }
         }
         nativeOwnerRecoveries.retainManagedTargets(managedNativeTargets)
         if failed {
-            positionRecoveryMessage = LocalizedMessage("应用重新启动后，部分图标的原显示设置尚未恢复。恢复记录已保留，请点击“重试恢复”；不会自动反复重试。")
+            let targetList = failedTargets.sorted().joined(separator: "、")
+            if failedTargets.allSatisfy({ $0 == "assessment-activation" }) {
+                // A transient connection failure only defers the next owner
+                // scan; it never blocks already saved visibility choices.
+                Self.diagnosticLogger.notice("nativeOwnerRecovery retryPending=true reason=assessment-activation")
+            } else {
+                positionRecoveryMessage = LocalizedMessage("应用重新启动后，\(targetList) 的原显示设置尚未恢复（\(failedTargets.count) 项）。恢复记录已保留，请点击“重试恢复”；不会自动反复重试。")
+            }
             recheckNativeVisibilityAccess()
         }
     }

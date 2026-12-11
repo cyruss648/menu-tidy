@@ -4,6 +4,13 @@ English summaries of the bundled release history. Full implementation details an
 
 ## [Unreleased]
 
+## [0.7.37] - 2026-12-11
+
+- Fixed a transient macOS 27 native visibility assessment activation failure being latched permanently, which skipped all later startup and periodic compensation and let hidden icons reappear in the menu bar. A temporary assessment failure now only defers the native owner-recovery scan and no longer blocks saved categories from being applied. Genuine recovery conflicts still keep the manual retry notice.
+- Native owner-recovery logs now include the specific target and failure reason so process-owner restoration failures can be distinguished from assessment connection timeouts.
+
+Verification: the local full gate passed 114 Python tests, 541 MenuTidyCore tests, 216 app tests, and a warnings-as-errors build. A new regression verifies that a failed assessment attempt does not prevent saved categories from being applied and that later refreshes retry. Packages use the project's self-signed release identity and are not Apple-notarized.
+
 ## [0.7.36] - 2026-12-10
 
 - Fixed a refresh that could remain stuck on “Reading icons…” with every item control disabled. Foreground refreshes now bound the wait for passive icon capture and pass the same operation deadline into the AX scan, so one incomplete system read cannot keep the interface busy indefinitely.
