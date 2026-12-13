@@ -6,6 +6,104 @@ import XCTest
 
 final class LaunchDiscoveryIntegrationTests: XCTestCase {
     @MainActor
+    func testShortLivedUnconfiguredProcessesCancelDiscoveryWithoutScanning() async throws {
+        let f = try Fixture(); defer { f.dispose() }
+        var scans = 0
+        f.system.beforeScan = { scans += 1 }
+        f.model.noteRunningApplications([])
+        for iteration in 0..<12 {
+            let start = 100 + Double(iteration) * 2
+            let helper = MenuBarOwner(pid: 20001, bundleIdentifier: "org.example.Helper",
+                name: "Helper", launchTime: start)
+            f.system.uptime = start
+            f.model.noteRunningApplications([helper])
+            f.model.noteRunningApplications([helper])
+            try await f.fire(start + 1)
+            f.model.noteRunningApplications([])
+            XCTAssertNil(f.system.maintenanceTimer)
+        }
+        XCTAssertEqual(scans, 0)
+        XCTAssertTrue(f.system.visibilityBatches.isEmpty)
+    }
+
+    @MainActor
+    func testUnconfiguredLaunchStillFindsAnIconAndRemovesItOnExit() async throws {
+        let f = try Fixture(); defer { f.dispose() }
+        let helper = MenuBarOwner(pid: 20001, bundleIdentifier: "org.example.New",
+            name: "New", launchTime: 100)
+        let icon = MenuBarItemSnapshot(id: "session:unconfigured", processIdentifier: helper.pid,
+            name: helper.name, ownerName: helper.name, bundleIdentifier: helper.bundleIdentifier,
+            frame: CGRect(x: 400, y: 0, width: 24, height: 24), hasReliableGeometry: true,
+            canMove: true, detail: "", persistentIdentity: false, ownIdentifier: nil)
+        f.system.identities = [icon.id: ObservedItemGroupHistory.Identity(id: icon.id,
+            pid: helper.pid, bundleIdentifier: helper.bundleIdentifier, launchTime: helper.launchTime)]
+        f.system.snapshots = [icon]
+        var scans = 0
+        f.system.beforeScan = { scans += 1 }
+        f.model.noteRunningApplications([])
+        f.model.noteRunningApplications([helper])
+        try await f.fire(105)
+        XCTAssertEqual(scans, 1)
+        XCTAssertTrue(f.model.items.contains { $0.id == icon.id && $0.isAvailable })
+        XCTAssertNil(f.system.maintenanceTimer)
+        f.system.identities.removeAll()
+        f.system.snapshots = []
+        f.model.noteRunningApplications([])
+        try await f.fire(106)
+        XCTAssertEqual(scans, 2)
+        XCTAssertFalse(f.model.items.contains { $0.id == icon.id && $0.isAvailable })
+        XCTAssertNil(f.system.maintenanceTimer)
+    }
+
+    @MainActor
+    func testSavedOwnerLaunchBypassesUnconfiguredProcessCooldown() async throws {
+        let f = try Fixture(); defer { f.dispose() }
+        let helper = MenuBarOwner(pid: 20001, bundleIdentifier: "org.example.Helper",
+            name: "Helper", launchTime: 100)
+        f.system.identities["helper"] = ObservedItemGroupHistory.Identity(id: "helper",
+            pid: helper.pid, bundleIdentifier: helper.bundleIdentifier, launchTime: helper.launchTime)
+        var refreshes = 0
+        f.system.beforeScan = { [weak model = f.model] in
+            if model?.isRefreshing == true { refreshes += 1 }
+        }
+        f.model.noteRunningApplications([])
+        f.model.noteRunningApplications([helper])
+        try await f.fire(105)
+        XCTAssertEqual(refreshes, 1)
+        try await f.fire(115)
+        XCTAssertEqual(refreshes, 1)
+        f.model.noteRunningApplications([helper, f.owner])
+        f.system.snapshots = [f.snapshot]
+        try await f.fire(116)
+        XCTAssertEqual(refreshes, 2)
+        XCTAssertEqual(f.model.panelItems.map(\.id), [f.snapshot.id])
+        f.model.noteRunningApplications([f.owner])
+        XCTAssertNil(f.system.maintenanceTimer)
+    }
+
+    @MainActor
+    func testUnconfiguredLaunchDuringScanRetainsItsOwnDeadline() async throws {
+        let f = try Fixture(); defer { f.dispose() }
+        let helper = MenuBarOwner(pid: 20001, bundleIdentifier: "org.example.Helper",
+            name: "Helper", launchTime: 100)
+        f.system.identities.removeAll()
+        f.model.noteRunningApplications([])
+        var scans = 0
+        f.system.beforeScan = { [weak model = f.model] in
+            scans += 1
+            if scans == 1 { model?.noteRunningApplications([helper]) }
+        }
+        f.model.refreshMenuItems()
+        await f.model.waitForTestingOperations()
+        f.system.identities["helper"] = ObservedItemGroupHistory.Identity(id: "helper",
+            pid: helper.pid, bundleIdentifier: helper.bundleIdentifier, launchTime: helper.launchTime)
+        try await f.fire(101)
+        XCTAssertEqual(scans, 1)
+        try await f.fire(105)
+        XCTAssertEqual(scans, 2)
+    }
+
+    @MainActor
     func testMembershipChangeDiscoversWithoutLaunchNotification() async throws {
         let f = try Fixture(); defer { f.dispose() }
         f.model.noteRunningApplications([])

@@ -4,6 +4,13 @@ English summaries of the bundled release history. Full implementation details an
 
 ## [Unreleased]
 
+## [0.7.38] - 2026-12-13
+
+- Reduced background CPU usage when browsers or other apps frequently start and stop helper processes. Menu Tidy combines duplicate notifications, cancels checks for helpers that already quit, and avoids repeatedly scanning apps without icons.
+- Automatic discovery of unfamiliar apps waits five seconds and batches checks at least 30 seconds apart. Saved categories still reconnect promptly. Use Refresh to check for new icons immediately.
+
+Upgrading preserves categories and drafts and requires no new permissions. The release uses the project's self-signed certificate and is not notarized by Apple.
+
 ## [0.7.37] - 2026-12-11
 
 - Fixed a transient macOS 27 native visibility assessment activation failure being latched permanently, which skipped all later startup and periodic compensation and let hidden icons reappear in the menu bar. A temporary assessment failure now only defers the native owner-recovery scan and no longer blocks saved categories from being applied. Genuine recovery conflicts still keep the manual retry notice.

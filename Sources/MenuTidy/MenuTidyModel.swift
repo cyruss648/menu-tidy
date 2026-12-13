@@ -314,7 +314,6 @@ final class MenuTidyModel: ObservableObject {
             launchTime = identity.launchTime
         }
     }
-    private var successfulScanOwnerKeys: Set<ScanOwnerKey> = []
     private var snapshotOwnerKeys: [pid_t: ScanOwnerKey] = [:]
     private var scanSchedule = MenuBarScanSchedule<ScanOwnerKey>()
     private var launchDiscovery = MenuBarLaunchDiscoverySchedule<ScanOwnerKey>()
@@ -1018,25 +1017,20 @@ final class MenuTidyModel: ObservableObject {
         noteRunningApplications(currentRunningApplicationOwners())
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
-                let launchedOwner: MenuBarOwner?
-                if name == NSWorkspace.didLaunchApplicationNotification,
-                   let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                   let epoch = MenuBarProcessIdentity.launchTime(for: app) {
-                    launchedOwner = MenuBarOwner(pid: app.processIdentifier, bundleIdentifier: app.bundleIdentifier,
-                        name: app.localizedName ?? "", launchTime: epoch)
-                } else { launchedOwner = nil }
+                let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 MainActor.assumeIsolated {
-                    guard let self else { return }
-                    if let launchedOwner { self.noteApplicationLaunch(launchedOwner) }
-                    guard self.ensureDesktopSessionAvailable() else { self.trayDiscoveryNeeded = true; return }
-                    self.registerDepartedNativeOwners()
-                    self.scheduleNativeOwnerRecoveryDiscoveryIfNeeded()
-                    self.pruneObservedGroupHistory()
-                    self.rebuildRows()
-                    self.refreshNativeAssessmentIfNeeded()
-                    self.refreshEnvironment()
-                    self.requestPassiveCaptureAfterEvent()
-                    self.trayDiscoveryNeeded = true
+                    guard let self, self.started, !self.stopping else { return }
+                    // Notifications and KVO often describe the same change.
+                    // Use one lifetime diff, including an early launch that
+                    // has not reached runningApplications yet.
+                    var owners = self.currentRunningApplicationOwners()
+                    if name == NSWorkspace.didLaunchApplicationNotification, let app,
+                       !owners.contains(where: { $0.pid == app.processIdentifier }),
+                       let epoch = MenuBarProcessIdentity.launchTime(for: app) {
+                        owners.append(MenuBarOwner(pid: app.processIdentifier, bundleIdentifier: app.bundleIdentifier,
+                            name: app.localizedName ?? "", launchTime: epoch))
+                    }
+                    self.noteRunningApplications(owners)
                 }
             })
         }
@@ -1308,7 +1302,7 @@ final class MenuTidyModel: ObservableObject {
         let passiveDue = !sessionResumePending && canSchedulePassiveIconCapture && passiveIconCaptureTask == nil
             ? passiveCaptureSchedule.nextAttemptAt : nil
         let recoveryDue: TimeInterval? = !sessionResumePending ? [
-            needsPositionRevalidation || (trayDiscoveryNeeded && !panelInteractionBusy)
+            needsPositionRevalidation || (trayDiscoveryNeeded && accessibilityGranted && !panelInteractionBusy)
                 ? lastRecoveryCheck + BackgroundMaintenanceSchedule.interactionInterval : nil,
             !panelInteractionBusy && accessibilityGranted ? launchDiscovery.nextAttemptAt.map {
                 max($0, lastRecoveryCheck + BackgroundMaintenanceSchedule.interactionInterval)
@@ -1498,16 +1492,34 @@ final class MenuTidyModel: ObservableObject {
         rescheduleMaintenanceTimer()
     }
 
-    func noteApplicationLaunch(_ owner: MenuBarOwner) {
-        guard owner.pid > 0, owner.launchTime.isFinite, owner.launchTime > 0 else { return }
+    private func needsPromptDiscovery(_ key: ScanOwnerKey) -> Bool {
+        // Saved choices apply to the bundle. An observed icon without a
+        // saved choice belongs only to its exact process lifetime: another
+        // instance of the same app may be a short-lived background worker.
+        if snapshotOwnerKeys[key.pid] == key { return true }
+        guard let bundle = key.bundleIdentifier else { return false }
+        return bundle == "com.apple.MenuBarAgent" || nativeTrayChoices.group(bundle: bundle) != nil ||
+            rules.rules.values.contains { $0.bundleIdentifier == bundle }
+    }
+
+    @discardableResult
+    func noteApplicationLaunch(_ owner: MenuBarOwner) -> Bool {
+        guard owner.pid > 0, owner.launchTime.isFinite, owner.launchTime > 0 else { return false }
+        let key = ScanOwnerKey(owner)
+        guard needsPromptDiscovery(key) || owner.name == "MenuBarAgent" else {
+            launchDiscovery.registerBackground(key, at: maintenanceUptime)
+            rescheduleMaintenanceTimer()
+            return false
+        }
         if usesNativeVisibility, let bundle = owner.bundleIdentifier,
            let group = nativeTrayChoices.group(bundle: bundle), group != .visible {
             nativeDiscoveryRevealBundles.insert(bundle)
-            launchDiscovery.registerPersistent(ScanOwnerKey(owner), at: maintenanceUptime)
+            launchDiscovery.registerPersistent(key, at: maintenanceUptime)
             refreshNativeAssessmentIfNeeded()
         }
-        launchDiscovery.register(ScanOwnerKey(owner), at: maintenanceUptime)
+        launchDiscovery.register(key, at: maintenanceUptime)
         trayDiscoveryNeeded = true
+        return true
     }
 
     private func currentRunningApplicationOwners() -> [MenuBarOwner] {
@@ -1526,16 +1538,36 @@ final class MenuTidyModel: ObservableObject {
         nativeDiscoveryRevealBundles.formIntersection(Set(valid.compactMap(\.bundleIdentifier)))
         guard let previous, previous != current else { return }
         let arrivals = valid.filter { !previous.contains(ScanOwnerKey($0)) }
-        for owner in arrivals { noteApplicationLaunch(owner) }
+        let departures = previous.subtracting(current)
+        var needsRefresh = departures.contains(where: needsPromptDiscovery)
+        for owner in arrivals {
+            if noteApplicationLaunch(owner) { needsRefresh = true }
+        }
         launchDiscovery.reconcile(current: current, observed: [])
-        Self.diagnosticLogger.notice("workspaceMembership arrivals=\(arrivals.count) departures=\(previous.subtracting(current).count)")
+        Self.diagnosticLogger.notice("workspaceMembership arrivals=\(arrivals.count) departures=\(departures.count)")
+        refreshEnvironment()
+        // An unseen helper exiting only cancels its own pending read. Do
+        // not rebuild the tray or restart capture for unrelated processes.
+        guard needsRefresh else {
+            // The native allow-list must admit a new app before discovery.
+            // Otherwise its status item can stay hidden during the first read.
+            if usesNativeAssessment, nativeAssessmentStore.isActive,
+               arrivals.contains(where: { owner in
+                   guard let bundle = owner.bundleIdentifier else { return false }
+                   return !nativeAssessmentStore.allowedBundles.contains(bundle) &&
+                       !nativeAssessmentStore.hiddenBundles.contains(bundle)
+               }), ensureDesktopSessionAvailable() {
+                nativeAssessmentStore.refresh(observedBundles: [])
+            }
+            rescheduleMaintenanceTimer()
+            return
+        }
         guard ensureDesktopSessionAvailable() else { trayDiscoveryNeeded = true; return }
         registerDepartedNativeOwners()
         scheduleNativeOwnerRecoveryDiscoveryIfNeeded()
         pruneObservedGroupHistory()
         rebuildRows()
         refreshNativeAssessmentIfNeeded()
-        refreshEnvironment()
         requestPassiveCaptureAfterEvent()
         trayDiscoveryNeeded = true
     }
@@ -3912,14 +3944,16 @@ final class MenuTidyModel: ObservableObject {
 
     /// Keep the complete identity table for remote host references; only the
     /// selected owners receive a root AX inventory query this round.
-    private func incrementalScanOwners(from allOwners: [MenuBarOwner], discover: Bool) -> [MenuBarOwner] {
+    func incrementalScanOwners(from allOwners: [MenuBarOwner], discover: Bool) -> [MenuBarOwner] {
         let savedBundles = Set(rules.rules.values.compactMap(\.bundleIdentifier))
             .union(nativeTrayChoices.choices.keys)
         let ownPID = ProcessInfo.processInfo.processIdentifier
         func rank(_ owner: MenuBarOwner) -> Int {
             if owner.pid == ownPID { return 0 }
             if owner.bundleIdentifier == "com.apple.MenuBarAgent" || owner.name == "MenuBarAgent" { return 1 }
-            if successfulScanOwnerKeys.contains(ScanOwnerKey(owner)) { return 2 }
+            // Only observed items earn priority. Promoting every queried
+            // process would turn bounded discovery into a full scan over time.
+            if snapshotOwnerKeys[owner.pid] == ScanOwnerKey(owner) { return 2 }
             if owner.bundleIdentifier.map(savedBundles.contains) == true { return 3 }
             return 4
         }
@@ -3929,7 +3963,7 @@ final class MenuTidyModel: ObservableObject {
             return $0.pid < $1.pid
         }
         let selected = scanSchedule.plan(current: sorted.map(ScanOwnerKey.init),
-            priority: Set(sorted.filter { rank($0) < 4 }.map(ScanOwnerKey.init)).union(launchDiscovery.targets),
+            priority: Set(sorted.filter { rank($0) < 4 }.map(ScanOwnerKey.init)).union(launchDiscovery.takeScanPriority()),
             discover: discover)
         let byKey = Dictionary(sorted.map { (ScanOwnerKey($0), $0) }, uniquingKeysWith: { first, _ in first })
         return selected.compactMap { byKey[$0] }
@@ -3949,6 +3983,7 @@ final class MenuTidyModel: ObservableObject {
         anchorScanSequence += 1
         let scanID = anchorScanSequence
         let layoutGeneration = screenLayoutGeneration
+        let membershipAtStart = runningApplicationKeys
         let (owners, bands) = menuBarScanInputs()
         let scanOwners = testingEnvironment.map { $0.enumerationOwners ?? owners }
             ?? incrementalScanOwners(from: owners, discover: discover)
@@ -4066,10 +4101,6 @@ final class MenuTidyModel: ObservableObject {
         guard layoutGeneration == screenLayoutGeneration else { throw MenuBarAccessError.cancelled }
         published = true
         scanSchedule.complete(scanned: scanOwners.map(ScanOwnerKey.init))
-        // Keep the previous round's successful owners as the next round's
-        // warm set. This bounds repeat work while the scheduler rotates
-        // through the remaining live processes.
-        successfulScanOwnerKeys = scannedOwnerKeys.intersection(currentOwnerKeys)
         let observedOwnerKeys = Set(snapshots.compactMap { snapshot in
             snapshotOwnerKeys[snapshot.processIdentifier]
         })
@@ -4106,8 +4137,17 @@ final class MenuTidyModel: ObservableObject {
                     initialDelay: launchDiscovery.persistentRetryInterval)
             }
         }
-        launchDiscovery.reconcile(current: currentOwnerKeys, observed: observedOwnerKeys)
-        let currentBundles = Set(owners.compactMap(\.bundleIdentifier))
+        // Workspace notifications can run while AX is suspended. Do not
+        // cancel a new process's pending read using the older scan inputs.
+        var liveOwnerKeys = currentOwnerKeys
+        if let runningApplicationKeys, runningApplicationKeys != membershipAtStart {
+            liveOwnerKeys = runningApplicationKeys
+            if let membershipAtStart, !observedOwnerKeys.isDisjoint(with: membershipAtStart.subtracting(liveOwnerKeys)) {
+                trayDiscoveryNeeded = true
+            }
+        }
+        launchDiscovery.reconcile(current: liveOwnerKeys, observed: observedOwnerKeys)
+        let currentBundles = Set(liveOwnerKeys.compactMap(\.bundleIdentifier))
         nativeDiscoveryRevealBundles = nativeDiscoveryRevealBundles.filter { bundle in
             !observedBundles.contains(bundle) &&
                 currentBundles.contains(bundle)
@@ -5941,7 +5981,8 @@ final class MenuTidyModel: ObservableObject {
         guard testingEnvironment == nil else { return }
         let managerNames: Set<String> = ["Barbee", "Bartender", "Bartender 7", "Bartender 6", "Ice", "Hidden Bar", "Hidden", "Dozer"]
         let active = Set(NSWorkspace.shared.runningApplications.compactMap(\.localizedName)).intersection(managerNames).sorted()
-        environmentIssue = active.isEmpty ? nil : LocalizedMessage("检测到 \(active.joined(separator: "、")) 正在运行。应用分类前请先退出其他整理器，避免重复控制图标。")
+        let issue: LocalizedMessage? = active.isEmpty ? nil : LocalizedMessage("检测到 \(active.joined(separator: "、")) 正在运行。应用分类前请先退出其他整理器，避免重复控制图标。")
+        if issue != environmentIssue { environmentIssue = issue }
     }
     func refreshLoginStatus() {
         guard !isUIPreview else { return }

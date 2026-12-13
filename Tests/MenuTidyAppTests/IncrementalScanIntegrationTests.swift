@@ -12,6 +12,47 @@ final class IncrementalScanIntegrationTests: XCTestCase {
         name: "Fixture host", launchTime: 100)
 
     @MainActor
+    func testShortLivedSiblingOfUnconfiguredIconOwnerDoesNotTriggerDiscovery() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.dispose() }
+        let sibling = MenuBarOwner(pid: 20001, bundleIdentifier: application.bundleIdentifier,
+            name: "Another instance", launchTime: 200)
+        var scans = 0
+        fixture.system.beforeScan = { scans += 1 }
+        fixture.model.noteRunningApplications([application, host])
+        fixture.model.noteRunningApplications([application, host, sibling])
+        fixture.system.uptime += 1
+        try XCTUnwrap(fixture.system.maintenanceTimer).fire()
+        await fixture.model.waitForTestingOperations()
+        fixture.model.noteRunningApplications([application, host])
+        XCTAssertEqual(scans, 0)
+        XCTAssertNil(fixture.system.maintenanceTimer)
+        XCTAssertEqual(fixture.model.items.count, 2)
+    }
+
+    @MainActor
+    func testNegativeOwnersDoNotAccumulateInThePrioritySet() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.dispose() }
+        let helpers = (0..<32).map { index in
+            MenuBarOwner(pid: 20000 + Int32(index), bundleIdentifier: "org.example.Helper\(index)",
+                name: "Helper", launchTime: 100)
+        }
+        for helper in helpers {
+            let id = "helper-\(helper.pid)"
+            fixture.system.identities[id] = ObservedItemGroupHistory.Identity(id: id, pid: helper.pid,
+                bundleIdentifier: helper.bundleIdentifier, launchTime: helper.launchTime)
+        }
+        let owners = [application, host] + helpers
+        fixture.system.enumerationOwners = owners
+        try await refresh(fixture)
+        let priority = fixture.model.incrementalScanOwners(from: owners, discover: false)
+        XCTAssertEqual(Set(priority.map(\.pid)), [application.pid, host.pid])
+        let batch = fixture.model.incrementalScanOwners(from: owners, discover: true)
+        XCTAssertEqual(batch.count, priority.count + 8)
+    }
+
+    @MainActor
     func testHostObservationsReplaceUnscannedOwnerRowsAcrossRepeatedRefreshes() async throws {
         let fixture = try await makeFixture()
         defer { fixture.dispose() }

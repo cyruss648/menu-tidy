@@ -2,6 +2,56 @@ import XCTest
 @testable import MenuTidyCore
 
 final class MenuBarLaunchDiscoveryScheduleTests: XCTestCase {
+    func testBackgroundLaunchRetiresWithoutReadingWhenItExitsEarly() {
+        var schedule = MenuBarLaunchDiscoverySchedule<String>()
+        schedule.registerBackground("helper", at: 100)
+        schedule.registerBackground("helper", at: 104)
+        XCTAssertEqual(schedule.nextAttemptAt, 105)
+        XCTAssertFalse(schedule.consumeDue(at: 104))
+        schedule.reconcile(current: [], observed: [])
+        XCTAssertNil(schedule.nextAttemptAt)
+        XCTAssertFalse(schedule.consumeDue(at: 110))
+        XCTAssertTrue(schedule.takeScanPriority().isEmpty)
+    }
+
+    func testBackgroundBatchesHaveASharedDeadlineAndKeepTheirFinalScanPriority() {
+        var schedule = MenuBarLaunchDiscoverySchedule<String>()
+        schedule.registerBackground("first", at: 100)
+        XCTAssertTrue(schedule.consumeDue(at: 105))
+        XCTAssertEqual(schedule.takeScanPriority(), ["first"])
+        for time in 106...134 {
+            schedule.registerBackground("helper-\(time)", at: Double(time))
+            XCTAssertFalse(schedule.consumeDue(at: Double(time)))
+            XCTAssertEqual(schedule.nextAttemptAt, 135)
+        }
+        XCTAssertTrue(schedule.consumeDue(at: 135))
+        XCTAssertFalse(schedule.targets.contains("first"))
+        let priority = schedule.takeScanPriority()
+        XCTAssertTrue(priority.contains("first"))
+        XCTAssertTrue(priority.contains("helper-106"))
+        XCTAssertFalse(priority.contains("helper-134"))
+        XCTAssertFalse(schedule.takeScanPriority().contains("first"))
+        XCTAssertEqual(schedule.nextAttemptAt, 165)
+        XCTAssertTrue(schedule.consumeDue(at: 165))
+        XCTAssertNil(schedule.nextAttemptAt)
+    }
+
+    func testPromptDiscoveryAndPersistentRetriesBypassBackgroundCooldown() {
+        var schedule = MenuBarLaunchDiscoverySchedule<String>()
+        schedule.registerBackground("helper", at: 100)
+        XCTAssertTrue(schedule.consumeDue(at: 105))
+        schedule.registerBackground("saved", at: 106)
+        schedule.register("saved", at: 106)
+        schedule.registerPersistent("late", at: 106, initialDelay: 2)
+        XCTAssertEqual(schedule.nextAttemptAt, 107)
+        XCTAssertTrue(schedule.consumeDue(at: 107))
+        XCTAssertEqual(schedule.nextAttemptAt, 108)
+        XCTAssertTrue(schedule.consumeDue(at: 108))
+        schedule.reconcile(current: ["saved", "late", "helper"], observed: ["saved", "late", "helper"])
+        XCTAssertNil(schedule.nextAttemptAt)
+        XCTAssertTrue(schedule.takeScanPriority().isEmpty)
+    }
+
     func testDelayedStatusCreationHasABoundedReadWindow() {
         var schedule = MenuBarLaunchDiscoverySchedule<String>()
         schedule.register("epoch-a", at: 100)
