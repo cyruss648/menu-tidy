@@ -333,19 +333,144 @@ final class NativeMenuBarAssessmentStoreTests: XCTestCase {
         XCTAssertFalse(store.isAllowed(bundle: backend.b))
         XCTAssertEqual(store.hiddenBundles, [backend.a, backend.b])
         XCTAssertFalse(backend.events.contains("invalidate 1"))
+        try await backend.expectRejection(in: store)
+        XCTAssertEqual(backend.requests.count, 3, "A late waiter must not trigger a retry")
         try await backend.waitForRequestCount(4)
         try await store.waitForPendingActivation()
         XCTAssertFalse(store.isAllowed(bundle: backend.a))
         XCTAssertFalse(store.isAllowed(bundle: backend.b))
         XCTAssertNil(store.lastError)
+        try await store.waitForPendingActivation()
         XCTAssertEqual(backend.events.suffix(2), ["activate 3", "invalidate 1"])
         store.restoreAll()
     }
 
     @MainActor
-    func testConcurrentWaitersSeeTheSameFailureAndARefreshRetriesTheLostRestriction() async throws {
+    func testLateWaiterDoesNotCarryRecoveryErrorsAcrossDirectShowOrRestoreAll() async throws {
+        let backend = Backend()
+        let store = backend.store(retryDelays: [.seconds(30)])
+        try await backend.hideBoth(in: store)
+        try await store.temporarilyReveal(bundle: backend.a)
+        backend.nextError = .rejected
+        store.rehide(bundle: backend.a)
+        try await backend.expectRejection(in: store)
+        try await backend.expectRejection(in: store)
+        XCTAssertTrue(store.hasPendingHide(bundle: backend.a))
+
+        let shown = await store.changeVisibility([backend.a: false], observedBundles: [])
+        try XCTUnwrap(shown[backend.a]).get()
+        try await store.waitForPendingActivation()
+        XCTAssertTrue(store.isAllowed(bundle: backend.a))
+        XCTAssertFalse(store.isAllowed(bundle: backend.b))
+
+        backend.nextError = .rejected
+        store.refresh(observedBundles: [], force: true)
+        try await backend.expectRejection(in: store)
+        try await backend.expectRejection(in: store)
+        XCTAssertTrue(store.needsRecovery)
+        store.restoreAll()
+        try await store.waitForPendingActivation()
+        XCTAssertFalse(store.isActive)
+        XCTAssertNil(store.lastError)
+    }
+
+    @MainActor
+    func testSupersededForcedRebuildStillReplacesAnEquivalentAllowList() async throws {
         let backend = Backend()
         let store = backend.store()
+        try await backend.hideBoth(in: store)
+        backend.automatic = false
+        store.refresh(observedBundles: [], force: true)
+        try await backend.waitForRequestCount(2)
+        let offline = "org.example.Offline"
+        store.syncDesiredHiddenBundles([backend.a, backend.b, offline])
+        backend.automatic = true
+        backend.finish(1)
+        try await store.waitForPendingActivation()
+        XCTAssertEqual(backend.requests, Array(repeating: backend.requests[0], count: 3))
+        XCTAssertEqual(backend.events, ["activate 0", "activate 1", "invalidate 1", "activate 2", "invalidate 0"])
+        XCTAssertFalse(store.isAllowed(bundle: offline))
+        store.refresh(observedBundles: [])
+        try await store.waitForPendingActivation()
+        XCTAssertEqual(backend.requests.count, 3)
+        store.restoreAll()
+    }
+
+    @MainActor
+    func testForceReceivedDuringActivationRequiresAnotherRebuild() async throws {
+        let backend = Backend()
+        let store = backend.store()
+        try await backend.hideBoth(in: store)
+        backend.automatic = false
+        store.refresh(observedBundles: [], force: true)
+        try await backend.waitForRequestCount(2)
+        store.refresh(observedBundles: [], force: true)
+        backend.automatic = true
+        backend.finish(1)
+        try await store.waitForPendingActivation()
+        XCTAssertEqual(backend.events, ["activate 0", "activate 1", "invalidate 0", "activate 2", "invalidate 1"])
+        XCTAssertEqual(backend.maxPending, 1)
+        store.restoreAll()
+    }
+
+    @MainActor
+    func testRestoreAndExplicitShowAdmitAXOnlyOwnerWithoutExposingSibling() async throws {
+        for direct in [false, true] {
+            let backend = Backend()
+            backend.running.remove(backend.a)
+            let store = backend.store()
+            try await backend.hideBoth(in: store)
+            if direct {
+                let results = await store.changeVisibility([backend.a: false], observedBundles: [])
+                try XCTUnwrap(results[backend.a]).get()
+            } else {
+                store.restore(bundle: backend.a)
+                try await store.waitForPendingActivation()
+            }
+            XCTAssertEqual(backend.requests.count, 2)
+            XCTAssertTrue(store.allowedBundles.contains(backend.a))
+            XCTAssertFalse(store.allowedBundles.contains(backend.b))
+            XCTAssertEqual(store.managedBundles, [backend.b])
+            store.refresh(observedBundles: [], force: true)
+            try await store.waitForPendingActivation()
+            XCTAssertFalse(store.allowedBundles.contains(backend.a), "A past restore is not a permanent observation")
+            let shown = await store.changeVisibility([backend.a: false], observedBundles: [])
+            try XCTUnwrap(shown[backend.a]).get()
+            XCTAssertTrue(store.allowedBundles.contains(backend.a))
+            XCTAssertFalse(store.allowedBundles.contains(backend.b))
+            store.restoreAll()
+        }
+    }
+
+    @MainActor
+    func testQueuedRehideWaiterCannotSucceedWhenDirectRevealTakesOverAndFails() async throws {
+        let backend = Backend()
+        let store = backend.store()
+        try await backend.hideBoth(in: store)
+        try await store.temporarilyReveal(bundle: backend.a)
+        backend.nextError = .rejected
+        store.rehide(bundle: backend.a)
+        // The main actor enters the wait before this task can replace the queued re-hide.
+        let replacement = Task { try await store.temporarilyReveal(bundle: backend.b) }
+        do {
+            try await store.waitForPendingActivation()
+            XCTFail("The old waiter has no successful re-hide to confirm")
+        } catch is CancellationError, Backend.Failure.rejected {}
+        do {
+            try await replacement.value
+            XCTFail("The direct request must report its own failure")
+        } catch Backend.Failure.rejected {}
+        XCTAssertEqual(backend.requests.count, 3)
+        XCTAssertTrue(store.isAllowed(bundle: backend.a))
+        XCTAssertFalse(store.isAllowed(bundle: backend.b))
+        XCTAssertTrue(store.hasPendingHide(bundle: backend.a))
+        store.restoreAll()
+    }
+
+    @MainActor
+    func testConcurrentWaitersSeeTheSameFailureAndScheduledRetryRebuildsLostRestriction() async throws {
+        let backend = Backend()
+        let store = backend.store(retryDelays: [.milliseconds(350)])
         try await backend.hideBoth(in: store)
         backend.automatic = false
         store.refresh(observedBundles: [], force: true)
@@ -362,8 +487,92 @@ final class NativeMenuBarAssessmentStoreTests: XCTestCase {
         }
         backend.automatic = true
         store.refresh(observedBundles: [])
+        try await backend.expectRejection(in: store)
+        XCTAssertEqual(backend.requests.count, 2, "An ordinary refresh must respect the retry delay")
+        XCTAssertTrue(store.needsRecovery)
+        try await backend.waitForRequestCount(3)
         try await store.waitForPendingActivation()
         XCTAssertEqual(backend.requests.count, 3, "A failed forced update is still needed")
+        XCTAssertNil(store.lastError)
+        store.restoreAll()
+    }
+
+    @MainActor
+    func testRepeatedRefreshRespectsFastAndSlowRehideRetries() async throws {
+        let backend = Backend()
+        let fast = Duration.milliseconds(200)
+        let slow = Duration.milliseconds(300)
+        let store = backend.store(retryDelays: [fast], recoveryDelay: slow)
+        defer { store.restoreAll() }
+        try await backend.hideBoth(in: store)
+        try await store.temporarilyReveal(bundle: backend.a)
+        backend.rejectionsRemaining = 2
+        store.rehide(bundle: backend.a)
+        try await backend.expectRejection(in: store)
+        // Keep refreshing through both deadlines. Neither bypassing the
+        // backoff nor restarting it on every refresh can pass this check.
+        for _ in 0..<30 {
+            for _ in 0..<20 { store.refresh(observedBundles: []) }
+            do {
+                try await store.waitForPendingActivation()
+                break
+            } catch Backend.Failure.rejected {
+                XCTAssertTrue(store.hasPendingHide(bundle: backend.a))
+            }
+        }
+        guard backend.requests.count == 5 else { return XCTFail("Expected one fast and one slow retry") }
+        XCTAssertGreaterThanOrEqual(backend.requestTimes[3] - backend.requestTimes[2], fast)
+        XCTAssertGreaterThanOrEqual(backend.requestTimes[4] - backend.requestTimes[3], slow)
+        XCTAssertNil(store.lastError)
+        XCTAssertFalse(store.isAllowed(bundle: backend.a))
+        XCTAssertFalse(store.isAllowed(bundle: backend.b))
+    }
+
+    @MainActor
+    func testRejectedInventoryChangeThrottlesQueuedRefreshWithoutBackgroundPolling() async throws {
+        let backend = Backend()
+        let store = backend.store(retryDelays: [], recoveryDelay: .milliseconds(250))
+        try await backend.hideBoth(in: store)
+        let inventory: Set<String> = ["org.example.New"]
+        backend.automatic = false
+        store.refresh(observedBundles: inventory)
+        try await backend.waitForRequestCount(2)
+        store.refresh(observedBundles: inventory)
+        backend.nextError = .rejected
+        backend.automatic = true
+        backend.finish(1)
+        try await backend.expectRejection(in: store)
+        XCTAssertEqual(backend.requests.count, 2)
+        XCTAssertFalse(store.needsRecovery)
+        try await store.waitForPendingActivation()
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(backend.requests.count, 2, "Healthy restrictions should not trigger slow polling")
+        store.refresh(observedBundles: inventory)
+        try await store.waitForPendingActivation()
+        XCTAssertEqual(backend.requests.count, 3)
+        XCTAssertTrue(store.allowedBundles.isSuperset(of: inventory))
+        store.restoreAll()
+    }
+
+    @MainActor
+    func testChangedAllowListNewForceAndUserIntentCanPreemptBackoff() async throws {
+        let backend = Backend()
+        let store = backend.store(retryDelays: [.seconds(30)])
+        try await backend.hideBoth(in: store)
+        backend.rejectionsRemaining = 3
+        store.refresh(observedBundles: [], force: true)
+        try await backend.expectRejection(in: store)
+        backend.running.insert("org.example.New")
+        store.refresh(observedBundles: [])
+        try await backend.expectRejection(in: store)
+        XCTAssertEqual(backend.requests.count, 3)
+        store.refresh(observedBundles: [], force: true)
+        try await backend.expectRejection(in: store)
+        XCTAssertEqual(backend.requests.count, 4)
+        store.rehide(bundle: backend.a)
+        try await store.waitForPendingActivation()
+        XCTAssertEqual(backend.requests.count, 5)
+        XCTAssertTrue(store.allowedBundles.contains("org.example.New"))
         XCTAssertNil(store.lastError)
         store.restoreAll()
     }
@@ -449,6 +658,7 @@ final class NativeMenuBarAssessmentStoreTests: XCTestCase {
         store.refresh(observedBundles: [], force: true)
         try await backend.waitForRequestCount(2)
         store.refresh(observedBundles: ["org.example.New"])
+        store.refresh(observedBundles: [], force: true)
         store.restoreAll()
         backend.finish(1)
         try await Task.sleep(for: .milliseconds(100))
@@ -456,6 +666,8 @@ final class NativeMenuBarAssessmentStoreTests: XCTestCase {
         XCTAssertFalse(store.isActive)
         XCTAssertTrue(store.managedBundles.isEmpty)
         XCTAssertTrue(store.allowedBundles.isEmpty)
+        XCTAssertNil(store.lastError)
+        XCTAssertFalse(store.needsRecovery)
         XCTAssertEqual(backend.events, ["activate 0", "activate 1", "invalidate 0", "invalidate 1"])
     }
 
@@ -469,6 +681,7 @@ final class NativeMenuBarAssessmentStoreTests: XCTestCase {
         let other = "org.example.Visible"
         lazy var running: Set<String> = [a, b, other]
         var requests: [Set<String>] = []
+        var requestTimes: [ContinuousClock.Instant] = []
         var events: [String] = []
         var automatic = true
         var nextError: Failure?
@@ -483,6 +696,7 @@ final class NativeMenuBarAssessmentStoreTests: XCTestCase {
                   retryDelays: retryDelays, recoveryDelay: recoveryDelay) { allowed in
                 let id = self.requests.count
                 self.requests.append(allowed)
+                self.requestTimes.append(.now)
                 let assertion = Store.Assertion(activate: { completion in
                     self.events.append("activate \(id)")
                     self.callbacks[id] = completion
@@ -501,6 +715,13 @@ final class NativeMenuBarAssessmentStoreTests: XCTestCase {
             try XCTUnwrap(results[a]).get()
             try XCTUnwrap(results[b]).get()
             XCTAssertEqual(store.hiddenBundles, [a, b])
+        }
+
+        func expectRejection(in store: Store, file: StaticString = #filePath, line: UInt = #line) async throws {
+            do {
+                try await store.waitForPendingActivation()
+                XCTFail("The waiter must receive the backend rejection", file: file, line: line)
+            } catch Failure.rejected {}
         }
 
         func finish(_ id: Int) {

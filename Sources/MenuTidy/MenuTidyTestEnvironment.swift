@@ -22,6 +22,7 @@ final class MenuTidyTestEnvironment {
     var visibilityBatches: [[String: Bool]] = []
     var hiddenBundles: [String] = []
     var restoredBundles: [String] = []
+    var onNextPermissionCheck: (() -> Void)?
     var beforeScan: (() async throws -> Void)?
     /// Root processes queried this round; host results may belong to other owners.
     var enumerationOwners: [MenuBarOwner]?

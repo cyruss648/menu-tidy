@@ -332,6 +332,52 @@ final class StartupPendingApplicationIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testRefreshStartedByPermissionCheckPreservesPendingNativeScanAndItsRetryDeadline() async throws {
+        let late = "org.example.LateNativeStatusItem"
+        let fixture = try makeFixture(choices: [bundle: .collapsible, late: .alwaysHidden],
+            nativeStartupRecovery: true)
+        defer { fixture.dispose() }
+        let (model, system) = (fixture.model, fixture.system)
+        system.nativeAssessmentAuthoritative = true
+        system.runningBundles = [bundle, late]
+        system.identities["session:late"] = ObservedItemGroupHistory.Identity(id: "session:late",
+            pid: 10001, bundleIdentifier: late, launchTime: 100)
+        system.managedBundles = [bundle]
+        system.allowed[bundle] = false
+        try fireMaintenance(system, at: 110)
+        await model.waitForTestingOperations()
+        XCTAssertEqual(model.desiredNativeAssessmentBundles, [bundle])
+
+        var refreshes = 0
+        system.beforeScan = { [weak model] in
+            if model?.isRefreshing == true { refreshes += 1 }
+        }
+        system.onNextPermissionCheck = {
+            XCTAssertFalse(model.panelInteractionBusy)
+            model.refreshMenuItems()
+            XCTAssertTrue(model.isRefreshing)
+        }
+        try fireMaintenance(system, at: 112)
+        XCTAssertNil(system.onNextPermissionCheck)
+        await model.waitForTestingOperations()
+        XCTAssertEqual(refreshes, 1)
+        XCTAssertNil(fixture.defaults.string(forKey: "nativeStartupEnvironment.v1"))
+        XCTAssertEqual(model.desiredNativeAssessmentBundles, [bundle])
+
+        addItem(to: system, id: "session:late", bundle: late, pid: 10001)
+        try fireMaintenance(system, at: 112.99)
+        await model.waitForTestingOperations()
+        XCTAssertEqual(refreshes, 1)
+        try fireMaintenance(system, at: 113)
+        await model.waitForTestingOperations()
+        XCTAssertEqual(refreshes, 2)
+        XCTAssertEqual(system.restoredBundles, [bundle])
+        XCTAssertEqual(model.desiredNativeAssessmentBundles, [bundle, late])
+        XCTAssertNotNil(fixture.defaults.string(forKey: "nativeStartupEnvironment.v1"))
+        XCTAssertNil(system.maintenanceTimer)
+    }
+
+    @MainActor
     func testNativeStartupRecoveryRetriesAnIncompleteInventoryBeforeRehiding() async throws {
         let lateBundle = "org.example.LateNativeStatusItem"
         let fixture = try makeFixture(

@@ -6,7 +6,7 @@ import XCTest
 
 final class LaunchDiscoveryIntegrationTests: XCTestCase {
     @MainActor
-    func testHelperLaunchCannotRevealAnAlreadyObservedHiddenOwner() async throws {
+    func testShortLivedHelpersCannotRevealOrRescanAnObservedHiddenOwner() async throws {
         let f = try Fixture(); defer { f.dispose() }
         f.system.nativeAssessmentAuthoritative = true
         f.system.snapshots = [f.snapshot]
@@ -15,14 +15,193 @@ final class LaunchDiscoveryIntegrationTests: XCTestCase {
         await f.model.waitForTestingOperations()
         XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
 
-        for epoch in 1...30 {
+        var scans = 0
+        f.system.beforeScan = { scans += 1 }
+        for epoch in 0..<30 {
+            let start = 100 + Double(epoch) * 2
+            f.system.uptime = start
             let helper = MenuBarOwner(pid: 10002, bundleIdentifier: f.bundle, name: "Helper",
-                launchTime: 100 + Double(epoch))
+                launchTime: start)
+            f.register(helper, id: "helper")
             f.model.noteRunningApplications([f.owner, helper])
+            try await f.fire(start + 1)
             XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+            f.system.identities.removeValue(forKey: "helper")
             f.model.noteRunningApplications([f.owner])
+            if f.system.maintenanceTimer != nil { try await f.fire(start + 2) }
         }
+        XCTAssertEqual(scans, 0)
+        XCTAssertNil(f.system.maintenanceTimer)
+        XCTAssertEqual(f.model.panelItems.map(\.id), [f.snapshot.id])
         XCTAssertTrue(f.system.restoredBundles.isEmpty)
+    }
+
+    @MainActor
+    func testSurvivingSiblingIconIsDiscoveredAndItsExitIsPrompt() async throws {
+        let f = try Fixture(); defer { f.dispose() }
+        f.system.nativeAssessmentAuthoritative = true
+        f.system.snapshots = [f.snapshot]
+        f.model.noteRunningApplications([f.owner])
+        f.model.refreshMenuItems()
+        await f.model.waitForTestingOperations()
+
+        let sibling = MenuBarOwner(pid: 10002, bundleIdentifier: f.bundle, name: "Fixture", launchTime: 100)
+        let icon = f.snapshot(for: sibling, id: "session:second")
+        f.register(sibling, id: icon.id)
+        f.system.snapshots.append(icon)
+        var refreshes = 0
+        f.system.beforeScan = { [weak model = f.model] in
+            if model?.isRefreshing == true { refreshes += 1 }
+        }
+        f.model.noteRunningApplications([f.owner, sibling])
+        try await f.fire(101)
+        XCTAssertEqual(refreshes, 0)
+        try await f.fire(105)
+        XCTAssertEqual(refreshes, 1)
+        XCTAssertTrue(f.model.items.contains { $0.id == icon.id && $0.isAvailable })
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+        XCTAssertNil(f.system.maintenanceTimer)
+
+        f.system.snapshots = [f.snapshot]
+        f.system.identities.removeValue(forKey: icon.id)
+        f.model.noteRunningApplications([f.owner])
+        try await f.fire(106)
+        XCTAssertEqual(refreshes, 2)
+        XCTAssertFalse(f.model.items.contains { $0.id == icon.id && $0.isAvailable })
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+        XCTAssertNil(f.system.maintenanceTimer)
+    }
+
+    @MainActor
+    func testMissingOwnerAndConcurrentHelperArrivalCannotRevealSavedBundle() async throws {
+        let f = try Fixture(); defer { f.dispose() }
+        f.system.nativeAssessmentAuthoritative = true
+        f.system.snapshots = [f.snapshot]
+        f.model.noteRunningApplications([f.owner])
+        f.model.refreshMenuItems()
+        await f.model.waitForTestingOperations()
+
+        let helper = MenuBarOwner(pid: 10002, bundleIdentifier: f.bundle, name: "Helper", launchTime: 101)
+        f.register(helper, id: "helper")
+        // Workspace drops the icon owner for one update, with no exit evidence.
+        f.model.noteRunningApplications([helper])
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+        try await f.fire(101)
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+        f.system.identities.removeValue(forKey: "helper")
+        f.model.noteRunningApplications([f.owner])
+        try await f.fire(102)
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+        XCTAssertEqual(f.model.panelItems.map(\.id), [f.snapshot.id])
+        XCTAssertTrue(f.system.restoredBundles.isEmpty)
+        XCTAssertNil(f.system.maintenanceTimer)
+    }
+
+    @MainActor
+    func testSameHiddenOwnerReturningAfterWorkspaceAndAXLossNeverOpensDiscoveryReveal() async throws {
+        let f = try Fixture(); defer { f.dispose() }
+        let original = try await f.loseObservedOwner()
+        let writes = f.system.visibilityBatches
+        XCTAssertTrue(f.system.restoredBundles.isEmpty)
+        f.system.identities[original.id] = original
+        f.model.noteRunningApplications([f.owner])
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+        try await f.fire(102)
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+        XCTAssertTrue(f.model.managementItems.isEmpty)
+        XCTAssertTrue(f.model.panelItems.isEmpty)
+
+        f.system.snapshots = [f.snapshot]
+        try await f.fire(104)
+        XCTAssertEqual(f.model.panelItems.map(\.id), [f.snapshot.id])
+        XCTAssertFalse(try XCTUnwrap(f.model.panelItems.first).isPending)
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+        XCTAssertEqual(f.system.visibilityBatches, writes)
+        XCTAssertTrue(f.system.restoredBundles.isEmpty)
+        XCTAssertNil(f.system.maintenanceTimer)
+    }
+
+    @MainActor
+    func testWorkspaceAndAXLossCannotRetryOrRebindARejectedOwner() async throws {
+        let f = try Fixture(); defer { f.dispose() }
+        f.system.beforeVisibilityRead = { throw MenuBarAccessError.rejected }
+        let original = try await f.loseObservedOwner()
+        let writes = f.system.visibilityBatches
+        XCTAssertNotNil(f.model.trayPlacementFailure(id: original.id))
+        f.system.beforeVisibilityRead = nil
+        f.system.identities[original.id] = original
+        f.system.snapshots = [f.snapshot]
+        f.model.noteRunningApplications([f.owner])
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+        try await f.fire(102)
+        XCTAssertEqual(f.system.visibilityBatches, writes)
+        XCTAssertNotNil(f.model.trayPlacementFailure(id: original.id))
+        XCTAssertTrue(try XCTUnwrap(f.model.managementItems.first).isPending)
+        XCTAssertNil(f.system.maintenanceTimer)
+    }
+
+    @MainActor
+    func testReplacementAfterWorkspaceAndAXLossStillGetsPromptDiscovery() async throws {
+        for reusedPID in [true, false] {
+            let f = try Fixture(); defer { f.dispose() }
+            let original = try await f.loseObservedOwner()
+            if !reusedPID { f.system.endedOwners = [original] }
+            let replacement = MenuBarOwner(pid: reusedPID ? f.owner.pid : 10002,
+                bundleIdentifier: f.bundle, name: "Fixture", launchTime: 101)
+            let icon = f.snapshot(for: replacement, id: "session:replacement")
+            f.register(replacement, id: icon.id)
+            f.model.noteRunningApplications([replacement])
+            XCTAssertTrue(f.model.desiredNativeAssessmentBundles.isEmpty)
+            f.system.snapshots = [icon]
+            try await f.fire(102)
+            XCTAssertEqual(f.model.panelItems.map(\.id), [icon.id])
+            XCTAssertFalse(try XCTUnwrap(f.model.panelItems.first).isPending)
+            XCTAssertEqual(f.system.restoredBundles, [f.bundle])
+            XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+            XCTAssertNil(f.system.maintenanceTimer)
+        }
+    }
+
+    @MainActor
+    func testObservedOwnerReplacementGetsFastRetriesEvenWhenLifetimesOverlap() async throws {
+        for (overlap, reusedPID) in [(false, true), (false, false), (true, false)] {
+            let f = try Fixture(); defer { f.dispose() }
+            f.system.nativeAssessmentAuthoritative = true
+            f.system.snapshots = [f.snapshot]
+            f.model.noteRunningApplications([f.owner])
+            f.model.refreshMenuItems()
+            await f.model.waitForTestingOperations()
+
+            let next = MenuBarOwner(pid: reusedPID ? f.owner.pid : 10002, bundleIdentifier: f.bundle,
+                name: "Fixture", launchTime: 101)
+            let icon = f.snapshot(for: next, id: "session:replacement")
+            var scans = 0
+            f.system.beforeScan = { [weak model = f.model] in
+                if model?.isRefreshing == true { scans += 1 }
+            }
+            f.system.uptime = 101
+            if overlap {
+                f.register(next, id: icon.id)
+                f.model.noteRunningApplications([f.owner, next])
+                XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+            }
+            f.system.snapshots = []
+            let old = try XCTUnwrap(f.system.identities.removeValue(forKey: f.snapshot.id))
+            if reusedPID { f.model.noteRunningApplications([]) }
+            else { f.system.endedOwners = [old] }
+            f.register(next, id: icon.id)
+            f.model.noteRunningApplications([next])
+            XCTAssertTrue(f.model.desiredNativeAssessmentBundles.isEmpty)
+            try await f.fire(102)
+            XCTAssertEqual(scans, 1)
+            XCTAssertTrue(f.model.panelItems.isEmpty)
+            f.system.snapshots = [icon]
+            try await f.fire(104)
+            XCTAssertEqual(scans, 2)
+            XCTAssertEqual(f.model.panelItems.map(\.id), [icon.id])
+            XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+            XCTAssertNil(f.system.maintenanceTimer)
+        }
     }
 
     @MainActor
@@ -550,6 +729,31 @@ final class LaunchDiscoveryIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testDisplayRecoveryWaitsForRefreshStartedByPermissionCheckBeforeReleasingAssessment() async throws {
+        let f = try Fixture(); defer { f.dispose() }
+        f.system.nativeAssessmentAuthoritative = true
+        f.system.runningBundles = [f.bundle]
+        f.system.snapshots = [f.snapshot]
+        f.model.screenLayoutDidChange()
+        f.system.onNextPermissionCheck = {
+            XCTAssertFalse(f.model.panelInteractionBusy)
+            f.model.refreshMenuItems()
+            XCTAssertTrue(f.model.isRefreshing)
+        }
+        try await f.fire(101)
+        XCTAssertNil(f.system.onNextPermissionCheck)
+        XCTAssertEqual(f.system.displayAssessmentReleases, 0)
+        try await f.fire(101.99)
+        XCTAssertEqual(f.system.displayAssessmentReleases, 0)
+        try await f.fire(102)
+        XCTAssertEqual(f.system.displayAssessmentReleases, 1)
+        XCTAssertEqual(f.system.displayAssessmentRefreshes, 1)
+        XCTAssertEqual(f.model.panelItems.map(\.id), [f.snapshot.id])
+        try await f.drainDisplayAssessmentReassertions()
+        XCTAssertNil(f.system.maintenanceTimer)
+    }
+
+    @MainActor
     func testDisplayChangeReleasesNativeAssessmentAndReconnectsRediscoveredIcons() async throws {
         let fixture = try Fixture()
         defer { fixture.dispose() }
@@ -695,8 +899,15 @@ final class LaunchDiscoveryIntegrationTests: XCTestCase {
         let suite: String
 
         var owner: MenuBarOwner { MenuBarOwner(pid: 10001, bundleIdentifier: bundle, name: "Fixture", launchTime: 100) }
-        var snapshot: MenuBarItemSnapshot {
-            MenuBarItemSnapshot(id: "session:new-status", processIdentifier: owner.pid,
+        var snapshot: MenuBarItemSnapshot { snapshot(for: owner, id: "session:new-status") }
+
+        func register(_ owner: MenuBarOwner, id: String) {
+            system.identities[id] = ObservedItemGroupHistory.Identity(id: id, pid: owner.pid,
+                bundleIdentifier: owner.bundleIdentifier, launchTime: owner.launchTime)
+        }
+
+        func snapshot(for owner: MenuBarOwner, id: String) -> MenuBarItemSnapshot {
+            MenuBarItemSnapshot(id: id, processIdentifier: owner.pid,
                 name: "Fixture", ownerName: "Fixture", bundleIdentifier: bundle,
                 frame: CGRect(x: -1, y: 1068, width: 34, height: 24), hasReliableGeometry: false,
                 canMove: true, detail: "", persistentIdentity: false, ownIdentifier: nil,
@@ -729,6 +940,24 @@ final class LaunchDiscoveryIntegrationTests: XCTestCase {
             system.uptime = time
             try XCTUnwrap(system.maintenanceTimer).fire()
             await model.waitForTestingOperations()
+        }
+
+        func loseObservedOwner() async throws -> ObservedItemGroupHistory.Identity {
+            system.nativeAssessmentAuthoritative = true
+            system.snapshots = [snapshot]
+            model.noteRunningApplications([owner])
+            model.refreshMenuItems()
+            await model.waitForTestingOperations()
+            XCTAssertEqual(model.panelItems.map(\.id), [snapshot.id])
+            let original = try XCTUnwrap(system.identities.removeValue(forKey: snapshot.id))
+            system.snapshots = []
+            model.noteRunningApplications([])
+            try await fire(101)
+            XCTAssertEqual(model.desiredNativeAssessmentBundles, [bundle])
+            XCTAssertTrue(model.managementItems.isEmpty)
+            XCTAssertTrue(model.panelItems.isEmpty)
+            XCTAssertFalse(model.items.contains { $0.isAvailable || $0.canMove })
+            return original
         }
 
         func drainDisplayAssessmentReassertions() async throws {

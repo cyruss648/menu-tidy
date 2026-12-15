@@ -319,6 +319,9 @@ final class MenuTidyModel: ObservableObject {
         }
     }
     private var snapshotOwnerKeys: [pid_t: ScanOwnerKey] = [:]
+    // Discovery only. Keep at most the last observed owner set per hidden
+    // bundle when both workspace membership and the AX inventory go missing.
+    private var missingHiddenIconOwners: Set<ScanOwnerKey> = []
     private var scanSchedule = MenuBarScanSchedule<ScanOwnerKey>()
     private var launchDiscovery = MenuBarLaunchDiscoverySchedule<ScanOwnerKey>()
     private var clientRecoveryPolicy = MenuBarClientRecoveryPolicy()
@@ -1395,10 +1398,21 @@ final class MenuTidyModel: ObservableObject {
         rescheduleMaintenanceTimer()
     }
 
+    private func nativeRecoveryRetryDue(at now: TimeInterval, forStartup: Bool) -> TimeInterval? {
+        if trayPlacementTask != nil || contextMenuVisible || (forStartup && (isPanelPresented || temporarilyRevealingAll)) {
+            return now + BackgroundMaintenanceSchedule.interactionInterval
+        }
+        // A new AX grant can start an ordinary refresh synchronously. Check
+        // again before releasing the assessment or consuming a pending scan.
+        if !panelInteractionBusy { refreshPermissions() }
+        if panelInteractionBusy { return now + BackgroundMaintenanceSchedule.interactionInterval }
+        return accessibilityGranted ? nil : now + BackgroundMaintenanceSchedule.permissionInterval
+    }
+
     private func runScreenLayoutRecovery(at now: TimeInterval) -> Bool {
         guard let due = screenLayoutRecoveryDue, screenLayoutRecoveryScheduled, now >= due else { return false }
-        guard !panelInteractionBusy, trayPlacementTask == nil, !contextMenuVisible else {
-            screenLayoutRecoveryDue = now + BackgroundMaintenanceSchedule.interactionInterval
+        if let retry = nativeRecoveryRetryDue(at: now, forStartup: false) {
+            screenLayoutRecoveryDue = retry
             return false
         }
         if !screenLayoutRecoveryAssessmentReleased {
@@ -1414,11 +1428,6 @@ final class MenuTidyModel: ObservableObject {
             rebuildRows()
         }
         screenLayoutRecoveryDue = nil
-        refreshPermissions()
-        guard accessibilityGranted else {
-            screenLayoutRecoveryDue = now + BackgroundMaintenanceSchedule.permissionInterval
-            return false
-        }
         Self.diagnosticLogger.notice("screenLayoutRecovery scan=true attempt=\(self.screenLayoutRecoveryAttempt + 1)")
         trayDiscoveryNeeded = false
         refreshMenuItems()
@@ -1530,14 +1539,33 @@ final class MenuTidyModel: ObservableObject {
         rescheduleMaintenanceTimer()
     }
 
+    private func isKnownIconOwner(_ key: ScanOwnerKey) -> Bool {
+        snapshotOwnerKeys[key.pid] == key || missingHiddenIconOwners.contains(key)
+    }
+
+    private func hasExistingIconOwner(for key: ScanOwnerKey) -> Bool {
+        func mayStillOwnIcon(_ observed: ScanOwnerKey) -> Bool {
+            guard observed.bundleIdentifier == key.bundleIdentifier else { return false }
+            if observed == key { return true }
+            if observed.pid == key.pid && observed.launchTime != key.launchTime { return false }
+            if runningApplicationKeys?.contains(observed) == true { return true }
+            // Workspace can omit an owner in the same update that adds a
+            // helper. Only positive exit evidence permits a bundle reveal.
+            return !nativeOwnerHasEnded(observed)
+        }
+        return snapshotOwnerKeys.values.contains(where: mayStillOwnIcon) ||
+            missingHiddenIconOwners.contains(where: mayStillOwnIcon)
+    }
+
     private func needsPromptDiscovery(_ key: ScanOwnerKey) -> Bool {
-        // Saved choices apply to the bundle. An observed icon without a
-        // saved choice belongs only to its exact process lifetime: another
-        // instance of the same app may be a short-lived background worker.
-        if snapshotOwnerKeys[key.pid] == key { return true }
+        if isKnownIconOwner(key) { return true }
         guard let bundle = key.bundleIdentifier else { return false }
-        return bundle == "com.apple.MenuBarAgent" || nativeTrayChoices.group(bundle: bundle) != nil ||
-            rules.rules.values.contains { $0.bundleIdentifier == bundle }
+        if bundle == "com.apple.MenuBarAgent" { return true }
+        guard nativeTrayChoices.group(bundle: bundle) != nil ||
+            rules.rules.values.contains(where: { $0.bundleIdentifier == bundle }) else { return false }
+        // A saved bundle can also launch short-lived workers. While a known
+        // icon is live, give unseen siblings the shared background window.
+        return !hasExistingIconOwner(for: key)
     }
 
     @discardableResult
@@ -1553,11 +1581,7 @@ final class MenuTidyModel: ObservableObject {
            let group = nativeTrayChoices.group(bundle: bundle), group != .visible {
             // Another process with this bundle may be a helper. Never open
             // the bundle-wide allow-list while its icon owner is still live.
-            let knownOwner = snapshotOwnerKeys.values.contains { observed in
-                observed.bundleIdentifier == bundle &&
-                    (observed == key || runningApplicationKeys?.contains(observed) == true)
-            }
-            if !knownOwner, !nativeTargetIsRevealed(.application(bundle: bundle)),
+            if !hasExistingIconOwner(for: key), !nativeTargetIsRevealed(.application(bundle: bundle)),
                nativeDiscoveryRevealBundles.insert(bundle).inserted {
                 refreshNativeAssessmentIfNeeded()
             }
@@ -1588,6 +1612,15 @@ final class MenuTidyModel: ObservableObject {
         var needsRefresh = departures.contains(where: needsPromptDiscovery)
         for owner in arrivals {
             if noteApplicationLaunch(owner) { needsRefresh = true }
+        }
+        // A replacement may have launched before the old icon owner left.
+        // Reevaluate surviving siblings since they won't be arrivals again.
+        for old in departures where isKnownIconOwner(old) {
+            guard let bundle = old.bundleIdentifier, nativeTrayChoices.group(bundle: bundle) != nil else { continue }
+            for owner in valid where owner.bundleIdentifier == bundle {
+                let key = ScanOwnerKey(owner)
+                if previous.contains(key), !isKnownIconOwner(key) { noteApplicationLaunch(owner) }
+            }
         }
         launchDiscovery.reconcile(current: current, observed: [])
         Self.diagnosticLogger.notice("workspaceMembership arrivals=\(arrivals.count) departures=\(departures.count)")
@@ -1815,7 +1848,13 @@ final class MenuTidyModel: ObservableObject {
     }
 
     func refreshPermissions() {
-        guard !isUIPreview, testingEnvironment == nil else { return }
+        if let testingEnvironment {
+            let onCheck = testingEnvironment.onNextPermissionCheck
+            testingEnvironment.onNextPermissionCheck = nil
+            onCheck?()
+            return
+        }
+        guard !isUIPreview else { return }
         lastPermissionCheck = ProcessInfo.processInfo.systemUptime
         let wasGranted = accessibilityGranted
         let trusted = AXIsProcessTrusted()
@@ -4091,11 +4130,13 @@ final class MenuTidyModel: ObservableObject {
         // scanner already publishes its current inventory uniquely by ID.
         let previousActualGroups = actualGroups
         let previousNativeEvidence = nativeVisibilityEvidence
+        let previousMissingOwners = missingHiddenIconOwners
         var published = false
         defer {
             if !published {
                 snapshots = previousSnapshots
                 snapshotOwnerKeys = previousSnapshotOwnerKeys
+                missingHiddenIconOwners = previousMissingOwners
                 actualGroups = previousActualGroups
                 nativeVisibilityEvidence = previousNativeEvidence
             }
@@ -4136,6 +4177,17 @@ final class MenuTidyModel: ObservableObject {
                 (snapshot.processIdentifier, ScanOwnerKey($0))
             }
         }, uniquingKeysWith: { first, _ in first })
+        let observedOwnerKeys = Set(snapshotOwnerKeys.values)
+        if usesNativeVisibility {
+            // Workspace notifications can arrive during the awaits below.
+            // Preserve only identities for missing hidden bundles. A fresh
+            // inventory replaces the last owner set for its entire bundle.
+            let missing = nativeTrayChoices.hiddenBundles.subtracting(observedOwnerKeys.compactMap(\.bundleIdentifier))
+            missingHiddenIconOwners = previousMissingOwners.filter { $0.bundleIdentifier.map(missing.contains) == true }
+            for key in previousSnapshotOwnerKeys.values where key.bundleIdentifier.map(missing.contains) == true {
+                if key.pid > 0, key.launchTime.isFinite, key.launchTime > 0 { missingHiddenIconOwners.insert(key) }
+            }
+        }
         actualGroups.removeAll()
         if usesNativeVisibility && !isArranging {
             await reconcileNativeVisibilityEvidence()
@@ -4165,10 +4217,12 @@ final class MenuTidyModel: ObservableObject {
         guard layoutGeneration == screenLayoutGeneration else { throw MenuBarAccessError.cancelled }
         published = true
         scanSchedule.complete(scanned: scanOwners.map(ScanOwnerKey.init))
-        let observedOwnerKeys = Set(snapshots.compactMap { snapshot in
-            snapshotOwnerKeys[snapshot.processIdentifier]
-        })
         let observedBundles = Set(snapshots.compactMap(\.bundleIdentifier))
+        let returningOwners = previousMissingOwners.intersection(observedOwnerKeys)
+        if !returningOwners.isEmpty, !isArranging,
+           usesNativeAssessment || testingEnvironment?.nativeAssessmentAuthoritative == true {
+            rebindNativeApplicationEvidenceToCurrentSnapshots(returningOwners: returningOwners)
+        }
         if usesNativeVisibility && isRefreshing && !isApplying && !isActivatingPanelItem && !isRefreshingNativeIcons {
             let failedOwnerKeys = Set(ownerReadFailures.filter { $0.error != AXError.noValue.rawValue }
                 .map { ScanOwnerKey($0.owner) })
@@ -5567,8 +5621,7 @@ final class MenuTidyModel: ObservableObject {
     }
 
     private func panelItemOwnerHasEnded(_ identity: ObservedItemGroupHistory.Identity) -> Bool {
-        if let testingEnvironment { return testingEnvironment.endedOwners.contains(identity) }
-        return Self.nativeOwnerHasEnded(identity)
+        nativeOwnerHasEnded(ScanOwnerKey(identity))
     }
 
     private func retireEndedPanelOwner(_ identity: ObservedItemGroupHistory.Identity) {
@@ -6193,6 +6246,7 @@ final class MenuTidyModel: ObservableObject {
         nativeStartupRecoveryRebindSucceeded = true
         nativeStartupRecoveryAssessmentReleased = false
         nativeDiscoveryRevealBundles.removeAll()
+        missingHiddenIconOwners.removeAll()
         screenLayoutRecoveryDue = nil
         screenLayoutRecoveryScheduled = false
         screenLayoutRecoveryAssessmentReleased = false
@@ -6299,15 +6353,8 @@ private extension MenuTidyModel {
               !stopping, !preparingToTerminate, desktopSessionAvailable, !sessionResumePending else {
             return
         }
-        if panelInteractionBusy || trayPlacementTask != nil || isPanelPresented ||
-            contextMenuVisible || temporarilyRevealingAll {
-            nativeStartupRecoveryDue = now + BackgroundMaintenanceSchedule.interactionInterval
-            Self.diagnosticLogger.notice("nativeStartupRebind skipped=true busy=true")
-            return
-        }
-        refreshPermissions()
-        guard accessibilityGranted else {
-            nativeStartupRecoveryDue = now + BackgroundMaintenanceSchedule.permissionInterval
+        if let retry = nativeRecoveryRetryDue(at: now, forStartup: true) {
+            nativeStartupRecoveryDue = retry
             return
         }
         if Self.nativeStartupRecoveryShouldScan(
@@ -6554,7 +6601,7 @@ private extension MenuTidyModel {
         })
         // Unknown process metadata is not evidence of an ended lifecycle.
         return nativeOwnerRecoveries.readyTargets(canRestore: true, liveTargets: liveTargets,
-            ownerIsCurrent: { !Self.nativeOwnerHasEnded($0) })
+            ownerIsCurrent: { !self.nativeOwnerHasEnded(ScanOwnerKey($0)) })
     }
 
     func scheduleNativeOwnerRecoveryDiscoveryIfNeeded() {
@@ -6623,9 +6670,15 @@ private extension MenuTidyModel {
         }
     }
 
-    static func nativeOwnerHasEnded(_ identity: ObservedItemGroupHistory.Identity) -> Bool {
-        MenuBarProcessIdentity.hasEnded(pid: identity.pid, bundleIdentifier: identity.bundleIdentifier,
-            launchTime: identity.launchTime)
+    private func nativeOwnerHasEnded(_ key: ScanOwnerKey) -> Bool {
+        if let testingEnvironment {
+            return testingEnvironment.endedOwners.contains { ScanOwnerKey($0) == key } ||
+                testingEnvironment.identities.values.contains {
+                    $0.pid == key.pid && $0.launchTime.isFinite && $0.launchTime > 0 && $0.launchTime != key.launchTime
+                }
+        }
+        return MenuBarProcessIdentity.hasEnded(pid: key.pid, bundleIdentifier: key.bundleIdentifier,
+            launchTime: key.launchTime)
     }
 
     func nativeTarget(for source: MenuBarItemSnapshot) async -> NativeVisibilityTarget? {
@@ -6837,7 +6890,7 @@ private extension MenuTidyModel {
         nativeVisibilityEvidence = confirmed
     }
 
-    private func rebindNativeApplicationEvidenceToCurrentSnapshots() {
+    private func rebindNativeApplicationEvidenceToCurrentSnapshots(returningOwners: Set<ScanOwnerKey>? = nil) {
         guard usesNativeVisibility else { return }
         var rebound = nativeVisibilityEvidence
         for snapshot in snapshots where snapshot.canMove && snapshot.ownIdentifier == nil {
@@ -6846,6 +6899,11 @@ private extension MenuTidyModel {
                   let identity = observedItemIdentity(snapshot),
                   ownerIsCurrent(identity) else { continue }
             let target = NativeVisibilityTarget.application(bundle: bundle)
+            if let returningOwners {
+                guard returningOwners.contains(ScanOwnerKey(identity)), group != .visible,
+                      trayConnectionAttempts[snapshot.id] == identity, trayPlacementFailure(id: snapshot.id) == nil,
+                      rules.rule(for: snapshot.id)?.visibility == group, nativeTargetIsManaged(target) else { continue }
+            }
             guard !nativeTargetIsRevealed(target),
                   let allowed = try? nativeAllowed(target),
                   allowed == (group == .visible) else { continue }

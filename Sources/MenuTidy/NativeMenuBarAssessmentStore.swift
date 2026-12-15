@@ -89,10 +89,20 @@ final class NativeMenuBarAssessmentStore {
     private var pendingActivation: Task<Void, Error>?
     private var inFlight: (generation: Int, task: Task<Void, Error>)?
     private var queued = false
-    private var forceNextActivation = false
+    // Only the successful replacement that saw the latest force can clear it.
+    private var pendingForces = 0
     private var generation = 0
     private var suspended = false
-    private var retry: (task: Task<Void, Never>, slow: Bool)?
+    private struct Retry {
+        let generation: Int
+        let forces: Int
+        let allowed: Set<String>
+        let error: Error
+        let slow: Bool
+        let deadline: ContinuousClock.Instant
+        var task: Task<Void, Never>?
+    }
+    private var retry: Retry?
     private var retryAttempt = 0
     private var retryDelays: [Duration] = [.seconds(1), .seconds(4), .seconds(12)]
     private var recoveryDelay: Duration = .seconds(60)
@@ -161,7 +171,7 @@ final class NativeMenuBarAssessmentStore {
 
     var needsRecovery: Bool {
         lastError != nil && !hiddenBundles.isEmpty &&
-            (forceNextActivation || hiddenBundles != committedHiddenBundles)
+            (pendingForces > 0 || hiddenBundles != committedHiddenBundles)
     }
 
     func hasPendingHide(bundle: String) -> Bool {
@@ -230,6 +240,7 @@ final class NativeMenuBarAssessmentStore {
             } else {
                 next.ownedBundles.remove(bundle)
                 next.hiddenBundles.remove(bundle)
+                pendingObservations.insert(bundle)
             }
         }
         do {
@@ -280,7 +291,7 @@ final class NativeMenuBarAssessmentStore {
         supersedePendingActivation()
         pendingObservations.removeAll()
         observedBundles.removeAll()
-        forceNextActivation = false
+        pendingForces = 0
         nextVisibilityRepair = -TimeInterval.infinity
         retryAttempt = 0
         releaseAssertion()
@@ -292,22 +303,30 @@ final class NativeMenuBarAssessmentStore {
         pendingActivation?.cancel()
         pendingActivation = nil
         queued = false
-        retry?.task.cancel()
+        retry?.task?.cancel()
         retry = nil
     }
 
     func waitForPendingActivation() async throws {
-        while let task = pendingActivation {
+        while let task = pendingActivation ?? (inFlight?.generation == generation ? inFlight?.task : nil) {
             let request = generation
             let result = await task.result
             if pendingActivation == task {
                 pendingActivation = nil
             } else if generation != request {
+                // A direct edit can cancel the queued task without publishing
+                // a replacement handle. Its outcome is not a confirmed re-hide.
+                guard pendingActivation != nil else { throw CancellationError() }
                 continue
             }
             // Another waiter can consume the shared handle first. Everyone
             // waiting on this same intent must still receive its error.
             return try result.get()
+        }
+        // A previous waiter may have consumed the handle during backoff.
+        // Only an unfulfilled visibility intent still needs to report failure.
+        if let retry, retry.generation == generation, needsRecovery {
+            throw retry.error
         }
     }
 
@@ -337,7 +356,7 @@ final class NativeMenuBarAssessmentStore {
     // after the preceding activation has finished, including its cleanup.
     private func scheduleAssertion(force: Bool = false) {
         guard canActivate, !suspended else { return }
-        forceNextActivation = forceNextActivation || force
+        if force { pendingForces += 1 }
         guard !queued else { return }
         queued = true
         pendingActivation = Task { @MainActor [weak self] in
@@ -371,27 +390,35 @@ final class NativeMenuBarAssessmentStore {
             }
             if let previous { _ = await previous.task.result }
             guard request == generation else { throw CancellationError() }
-            let force = forceNextActivation
-            forceNextActivation = false
+            let forces = pendingForces
+            let allowed = proposedAllowList(for: next, force: forces > 0)
+            // An ordinary scan can be queued before the previous call fails.
+            // Compare the effective list here and leave its retry timer alone.
+            if let retry, retry.generation == request, retry.forces == forces, retry.allowed == allowed,
+               retry.task != nil || ContinuousClock.now < retry.deadline {
+                throw retry.error
+            }
             do {
-                try await applyAssertion(next, generation: request, force: force)
+                if next.hiddenBundles.isEmpty {
+                    releaseAssertion()
+                } else if forces > 0 || !isActive || allowed != allowedBundles {
+                    try await applyAssertion(allowed: allowed, hiddenCount: next.hiddenBundles.count, generation: request)
+                }
+                if pendingForces == forces { pendingForces = 0 }
                 let recovered = lastError != nil
                 ownership = next
                 committedHiddenBundles = next.hiddenBundles
-                retry?.task.cancel()
+                retry?.task?.cancel()
                 retry = nil
                 retryAttempt = 0
                 lastError = nil
                 if recovered { didRecover?() }
             } catch {
                 guard request == generation else { throw CancellationError() }
-                // A failed wake/display repair cannot be satisfied by a
-                // no-op refresh of the previously committed list.
-                forceNextActivation = forceNextActivation || force
                 lastError = error.localizedMessage
                 Self.logger.error("assessment activationFailed=true scheduled=\(scheduled) retained=\(self.isActive) hiddenBundles=\(self.committedHiddenBundles.count)")
-                if scheduled || hiddenBundles != committedHiddenBundles || force {
-                    scheduleRetry()
+                if scheduled || hiddenBundles != committedHiddenBundles || forces > 0 {
+                    scheduleRetry(allowed: allowed, forces: forces, error: error)
                 }
                 throw error
             }
@@ -403,30 +430,33 @@ final class NativeMenuBarAssessmentStore {
     // Never poll a healthy list. After the quick attempts, keep one slow
     // retry only while saved visibility is unfulfilled or the agent lost
     // its restriction. A rejected direct edit is not a new saved intent.
-    private func scheduleRetry() {
-        guard !suspended, retry == nil, !hiddenBundles.isEmpty else { return }
+    private func scheduleRetry(allowed: Set<String>, forces: Int, error: Error) {
+        guard !suspended, !hiddenBundles.isEmpty else { return }
         let slow = retryAttempt >= retryDelays.count
-        guard !slow || needsRecovery else { return }
         let delay = slow ? recoveryDelay : retryDelays[retryAttempt]
+        retry?.task?.cancel()
+        retry = Retry(generation: generation, forces: forces, allowed: allowed, error: error,
+                      slow: slow, deadline: .now + delay)
+        // Inventory-only failures still throttle identical scans after the
+        // quick attempts, without waking the process for a healthy restriction.
+        guard !slow || needsRecovery else { return }
         if !slow { retryAttempt += 1 }
-        let task = Task { @MainActor [weak self] in
+        retry?.task = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: delay) } catch { return }
             guard !Task.isCancelled, let self else { return }
             self.retry = nil
             self.scheduleAssertion()
         }
-        retry = (task, slow)
     }
 
-    private func applyAssertion(_ next: NativeMenuBarAssessmentOwnership, generation request: Int,
-                                force: Bool) async throws {
+    private func proposedAllowList(for next: NativeMenuBarAssessmentOwnership, force: Bool) -> Set<String> {
         let hidden = next.hiddenBundles
+        // A restored AX owner can be missing from both live inventories.
+        // Carry it across this transition only, then use normal idle eviction.
         let observations = observedBundles.union(pendingObservations).union(next.revealedBundles)
+            .union(committedHiddenBundles.subtracting(hidden))
         pendingObservations.removeAll()
-        guard !hidden.isEmpty else {
-            releaseAssertion()
-            return
-        }
+        guard !hidden.isEmpty else { return [] }
         var allowed = Self.allowedBundleIdentifiers(ownBundle: Bundle.main.bundleIdentifier ?? "dev.hdh.MenuTidy",
             observedBundles: observations, runningBundles: runningBundles(), hiddenBundles: hidden)
         // Keep a small set of exited helpers to avoid reconnecting on every
@@ -435,8 +465,11 @@ final class NativeMenuBarAssessmentStore {
         if !force, isActive {
             let idle = allowedBundles.subtracting(allowed).subtracting(hidden)
             if idle.count <= Self.idleBundleLimit { allowed.formUnion(idle) }
-            if allowed == allowedBundles { return }
         }
+        return allowed
+    }
+
+    private func applyAssertion(allowed: Set<String>, hiddenCount: Int, generation request: Int) async throws {
         let candidate = try makeAssertion(allowed: allowed)
         try await activateWithTimeout(candidate)
         guard request == generation else {
@@ -447,7 +480,7 @@ final class NativeMenuBarAssessmentStore {
         assertion = candidate
         allowedBundles = allowed
         previous?.invalidate()
-        Self.logger.notice("assessment active=true allowedBundles=\(allowed.count) hiddenBundles=\(hidden.count)")
+        Self.logger.notice("assessment active=true allowedBundles=\(allowed.count) hiddenBundles=\(hiddenCount)")
     }
 
     private func makeAssertion(allowed: Set<String>) throws -> Assertion {
