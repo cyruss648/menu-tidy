@@ -5,6 +5,30 @@ import XCTest
 
 final class NativeBatchApplicationIntegrationTests: XCTestCase {
     @MainActor
+    func testMissingOwnerMetadataCannotRevealPendingRecoveriesAsABatch() async throws {
+        let f = try Fixture(); defer { f.dispose() }
+        f.system.nativeAssessmentAuthoritative = true
+        f.model.applyPendingTrayPlacements()
+        await f.model.waitForTestingOperations()
+        XCTAssertEqual(f.system.managedBundles, [f.a, f.b])
+        let identities = f.system.identities
+        let owners = identities.values.map {
+            MenuBarOwner(pid: $0.pid, bundleIdentifier: $0.bundleIdentifier, name: "Fixture", launchTime: $0.launchTime)
+        }
+        f.model.noteRunningApplications(owners)
+        f.system.identities.removeAll()
+        f.model.noteRunningApplications([])
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.a, f.b])
+        f.system.identities = identities
+        f.model.noteRunningApplications(owners)
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.a, f.b])
+        f.model.refreshMenuItems()
+        await f.model.waitForTestingOperations()
+        XCTAssertTrue(f.system.restoredBundles.isEmpty)
+        XCTAssertEqual(f.model.trayPlacementOutstandingCount, 0)
+    }
+
+    @MainActor
     func testApplyAllSharesScanAndWritesAllTargetsBeforeFirstVisibilityConfirmation() async throws {
         let f = try Fixture(includeVisible: true); defer { f.dispose() }
         var scans = 0, observations = 0

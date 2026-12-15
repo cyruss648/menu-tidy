@@ -4,6 +4,16 @@ English summaries of the bundled release history. Full implementation details an
 
 ## [Unreleased]
 
+## [0.7.39] - 2026-12-15
+
+- Fixed hidden icons reappearing on macOS 27 when apps start and quit frequently. A temporary loss of process information or the launch of a helper no longer exposes existing icons. Menu Tidy still discovers new icons when an app restarts.
+- After startup or a display change, Menu Tidy prioritizes restoring the menu bar. It hides icons it has already found while continuing to look for late arrivals.
+- Menu Tidy combines duplicate refreshes and sends one visibility update at a time. If an update fails or times out, the last confirmed settings stay in effect. Menu Tidy cleans up late replies and limits how many identifiers it keeps for helpers that have quit.
+- If an icon stays visible after a temporary reveal, Menu Tidy makes three quick attempts to hide it, then retries once a minute. Retries pause while the screen is locked and stop when the icon is hidden or you choose to keep it visible. They never reopen the menu.
+- When the tray is collapsed, Menu Tidy can reapply saved settings sooner if its existing Accessibility checks confirm that an icon is still reachable. These checks can trigger a repair at most once a minute.
+
+Upgrading preserves categories and drafts and requires no new permissions. This version uses the project's self-signed certificate and is not notarized by Apple.
+
 ## [0.7.38] - 2026-12-13
 
 - Reduced background CPU usage when browsers or other apps frequently start and stop helper processes. Menu Tidy combines duplicate notifications, cancels checks for helpers that already quit, and avoids repeatedly scanning apps without icons.

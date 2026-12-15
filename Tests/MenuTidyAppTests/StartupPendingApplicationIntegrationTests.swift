@@ -299,6 +299,39 @@ final class StartupPendingApplicationIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testRecoveryHasPriorityAndRehidesKnownAppsWhileWaitingForOneLateIcon() async throws {
+        let late = "org.example.LateNativeStatusItem"
+        let fixture = try makeFixture(choices: [bundle: .collapsible, late: .alwaysHidden],
+            nativeStartupRecovery: true)
+        defer { fixture.dispose() }
+        let (model, system) = (fixture.model, fixture.system)
+        system.nativeAssessmentAuthoritative = true
+        system.runningBundles = [bundle, late]
+        system.managedBundles = [bundle]
+        system.allowed[bundle] = false
+        let host = MenuBarOwner(pid: 20001, bundleIdentifier: "com.apple.MenuBarAgent",
+            name: "MenuBarAgent", launchTime: 100)
+        // Ordinary launch discovery and the 30-second pending batch are both
+        // overdue. Neither should delay the recovery scan or race its hold.
+        model.noteApplicationLaunch(host)
+        try fireMaintenance(system, at: 130)
+        await model.waitForTestingOperations()
+        XCTAssertEqual(system.restoredBundles, [bundle])
+        XCTAssertEqual(model.desiredNativeAssessmentBundles, [bundle])
+        XCTAssertTrue(system.visibilityBatches.isEmpty)
+        XCTAssertNotNil(system.maintenanceTimer)
+
+        model.noteApplicationLaunch(host)
+        addItem(to: system, id: "session:late", bundle: late, pid: 10001)
+        try fireMaintenance(system, at: 133)
+        await model.waitForTestingOperations()
+        XCTAssertEqual(model.desiredNativeAssessmentBundles, [bundle, late])
+        XCTAssertEqual(system.restoredBundles, [bundle])
+        XCTAssertEqual(Set(system.hiddenBundles), [bundle, late])
+        XCTAssertEqual(model.trayPlacementOutstandingCount, 0)
+    }
+
+    @MainActor
     func testNativeStartupRecoveryRetriesAnIncompleteInventoryBeforeRehiding() async throws {
         let lateBundle = "org.example.LateNativeStatusItem"
         let fixture = try makeFixture(

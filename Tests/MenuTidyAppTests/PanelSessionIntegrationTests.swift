@@ -99,6 +99,34 @@ final class PanelSessionIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testTransientAssessmentRehideDoesNotBlockClassificationOrRepeatPanelAction() async throws {
+        let f = try await Fixture.make(); defer { f.dispose() }
+        let saved = f.defaults.data(forKey: "nativeTrayChoices.v1")
+        f.system.nativeAssessmentAuthoritative = true
+        f.system.beforeVisibilityRead = {
+            guard !f.system.rehiddenBundles.isEmpty else { return }
+            f.system.allowed[f.bundle] = true
+            throw MenuBarAccessError.rejected
+        }
+        await f.activate()
+        f.model.closeIconPanel()
+        XCTAssertEqual(f.system.panelPressCount, 1)
+        XCTAssertTrue(f.model.nativeAssessmentActivationPending)
+        XCTAssertNil(f.model.positionRecoveryMessage)
+        XCTAssertTrue(f.model.trayPlacementSelectionAllowed)
+        XCTAssertFalse(f.model.canAutomaticallyInstallUpdate)
+
+        f.system.beforeVisibilityRead = nil
+        f.system.allowed[f.bundle] = false
+        f.model.assessmentDidRecover()
+        XCTAssertFalse(f.model.nativeAssessmentActivationPending)
+        XCTAssertTrue(f.model.canAutomaticallyInstallUpdate)
+        XCTAssertEqual(f.system.panelPressCount, 1)
+        XCTAssertEqual(f.defaults.data(forKey: "nativeTrayChoices.v1"), saved)
+        XCTAssertEqual(f.model.trayPlacementOutstandingCount, 0)
+    }
+
+    @MainActor
     func testActionWithoutAPresentationStillReportsARealRehideFailure() async throws {
         let f = try await Fixture.make(); defer { f.dispose() }
         f.system.panelPressReturnsPresentation = false

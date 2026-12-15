@@ -48,21 +48,76 @@ final class NativeMenuBarAssessmentStore {
         var localizedMessage: LocalizedMessage { message }
     }
 
+    // Both the configuration and the assertion stay on the main actor. Only
+    // the error from the framework callback crosses a queue boundary.
+    @MainActor
+    final class Assertion {
+        typealias Completion = @MainActor @Sendable (Error?) -> Void
+        let activate: (@escaping Completion) -> Void
+        let invalidate: () -> Void
+        let invalidateLate: () -> Void
+
+        init(activate: @escaping (@escaping Completion) -> Void, invalidate: @escaping () -> Void,
+             invalidateLate: (() -> Void)? = nil) {
+            self.activate = activate
+            self.invalidate = invalidate
+            self.invalidateLate = invalidateLate ?? invalidate
+        }
+    }
+
     private let configurationClass: NSObject.Type?
     private let assertionClass: NSObject.Type?
     private let canActivate: Bool
-    private var assertion: NSObject?
-    private var configuration: NSObject?
-    private var pendingActivation: Task<Void, Error>?
-    private var generation = 0
+    private let runningBundles: () -> Set<String>
+    private let activationTimeout: Duration
+    private var assertion: Assertion?
+    private var ownership = NativeMenuBarAssessmentOwnership(ownedBundles: [], hiddenBundles: [], revealedBundles: [])
+    private var committedHiddenBundles: Set<String> = []
+    // Snapshots replace one another. Early workspace arrivals need protection
+    // only until the next activation can read NSWorkspace for itself.
     private var observedBundles: Set<String> = []
-    private(set) var ownedBundles: Set<String> = []
-    private(set) var hiddenBundles: Set<String> = []
-    private(set) var revealedBundles: Set<String> = []
+    private var pendingObservations: Set<String> = []
+    // Covers short bursts of 100 helpers without an exit-only update. The
+    // 255-byte identifier limit bounds the surplus string payload to 32 KiB.
+    private static let idleBundleLimit = 128
     private(set) var allowedBundles: Set<String> = []
     private(set) var lastError: LocalizedMessage?
+    var didRecover: (() -> Void)?
+
+    // A synchronous caller can schedule work and await its result later.
+    // Cancelling that waiter must never detach an outstanding framework call.
+    private var pendingActivation: Task<Void, Error>?
+    private var inFlight: (generation: Int, task: Task<Void, Error>)?
+    private var queued = false
+    private var forceNextActivation = false
+    private var generation = 0
+    private var suspended = false
+    private var retry: (task: Task<Void, Never>, slow: Bool)?
+    private var retryAttempt = 0
+    private var retryDelays: [Duration] = [.seconds(1), .seconds(4), .seconds(12)]
+    private var recoveryDelay: Duration = .seconds(60)
+    private var nextVisibilityRepair = -TimeInterval.infinity
+
+    #if DEBUG
+    private var testAssertion: ((Set<String>) throws -> Assertion)?
+
+    init(runningBundles: @escaping () -> Set<String>, timeout: Duration = .seconds(3),
+         retryDelays: [Duration]? = nil, recoveryDelay: Duration = .seconds(60),
+         makeAssertion: @escaping (Set<String>) throws -> Assertion) {
+        self.runningBundles = runningBundles
+        activationTimeout = timeout
+        if let retryDelays { self.retryDelays = retryDelays }
+        self.recoveryDelay = recoveryDelay
+        configurationClass = nil
+        assertionClass = nil
+        canActivate = true
+        testAssertion = makeAssertion
+    }
+    #endif
 
     init() {
+        runningBundles = { Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)) }
+        activationTimeout = .seconds(3)
         _ = dlopen(Self.frameworkPath, RTLD_NOW | RTLD_LOCAL)
         let configurationClass = NSClassFromString(Self.configurationClassName) as? NSObject.Type
         let assertionClass = NSClassFromString(Self.assertionClassName) as? NSObject.Type
@@ -83,153 +138,177 @@ final class NativeMenuBarAssessmentStore {
 
     var isAvailable: Bool { canActivate }
     var isActive: Bool { assertion != nil }
-    var managedBundles: Set<String> { ownedBundles }
+    var managedBundles: Set<String> { ownership.ownedBundles }
+    var hiddenBundles: Set<String> { ownership.hiddenBundles }
+    var revealedBundles: Set<String> { ownership.revealedBundles }
 
     func syncDesiredHiddenBundles(_ bundles: Set<String>) {
         guard canActivate else { return }
-        let filtered = bundles.filter(Self.isApplicationBundle)
-        var next = NativeMenuBarAssessmentOwnership(ownedBundles: ownedBundles,
-            hiddenBundles: hiddenBundles, revealedBundles: revealedBundles)
-        let previous = next
-        next.reconcile(desiredHiddenBundles: filtered)
-        hiddenBundles = next.hiddenBundles
-        ownedBundles = next.ownedBundles
-        revealedBundles = next.revealedBundles
-
-        if filtered.isEmpty {
-            // A removed or visible choice must release the process-owned
-            // assertion immediately. Leaving it alive makes the application
-            // remain hidden until Menu Tidy exits or is restarted.
+        let previous = ownership
+        ownership.reconcile(desiredHiddenBundles: bundles.filter(Self.isApplicationBundle))
+        if managedBundles.isEmpty {
             invalidate()
             return
         }
-        guard next != previous else { return }
-        if assertion != nil {
-            // The current assertion no longer represents the persisted set.
-            // Replace it while keeping sibling hidden bundles covered.
-            scheduleAssertion()
+        guard previous != ownership else { return }
+        generation += 1
+        if isActive || inFlight != nil { scheduleAssertion() }
+    }
+
+    func isManaged(bundle: String) -> Bool { managedBundles.contains(bundle) }
+    func isTemporarilyRevealed(bundle: String) -> Bool { revealedBundles.contains(bundle) }
+    func isAllowed(bundle: String) -> Bool { !committedHiddenBundles.contains(bundle) }
+
+    var needsRecovery: Bool {
+        lastError != nil && !hiddenBundles.isEmpty &&
+            (forceNextActivation || hiddenBundles != committedHiddenBundles)
+    }
+
+    func hasPendingHide(bundle: String) -> Bool {
+        lastError != nil && hiddenBundles.contains(bundle) && !committedHiddenBundles.contains(bundle)
+    }
+
+    func setSuspended(_ value: Bool) {
+        guard suspended != value else { return }
+        suspended = value
+        if value {
+            supersedePendingActivation()
+            pendingObservations.removeAll()
+        } else if !hiddenBundles.isEmpty {
+            scheduleAssertion(force: true)
         }
     }
 
-    func isManaged(bundle: String) -> Bool { ownedBundles.contains(bundle) }
-    func isTemporarilyRevealed(bundle: String) -> Bool { revealedBundles.contains(bundle) }
-    func isAllowed(bundle: String) -> Bool { !hiddenBundles.contains(bundle) }
+    func refresh(observedBundles: Set<String>, force: Bool = false) {
+        guard canActivate, !suspended, !hiddenBundles.isEmpty else { return }
+        updateInventory(observedBundles)
+        scheduleAssertion(force: force)
+    }
 
-    func refresh(observedBundles: Set<String>) {
-        guard canActivate, !hiddenBundles.isEmpty else { return }
-        self.observedBundles.formUnion(observedBundles.filter(Self.isApplicationBundle))
+    func admitArrivals(_ bundles: Set<String>) {
+        guard canActivate, !suspended, !hiddenBundles.isEmpty else { return }
+        pendingObservations.formUnion(bundles.filter(Self.isApplicationBundle))
         scheduleAssertion()
     }
 
-    /// Apply a set of application-wide visibility changes and wait for the
-    /// private assertion callback. A timeout fails closed for this operation;
-    /// the caller keeps its draft and can retry after the desktop is ready.
+    private func updateInventory(_ bundles: Set<String>) {
+        observedBundles = bundles.filter(Self.isApplicationBundle)
+        pendingObservations.formUnion(observedBundles)
+    }
+
+    /// A failed re-hide still has a visible *committed* state. Once the
+    /// short retries end, a verified hit can bring recovery forward, even
+    /// if revealing the only hidden application released the assertion.
+    func canRepairVisibility(bundle: String, at now: TimeInterval) -> Bool {
+        !suspended && inFlight == nil && !queued && retry?.slow != false && revealedBundles.isEmpty &&
+            hiddenBundles.contains(bundle) && (committedHiddenBundles.contains(bundle) || hasPendingHide(bundle: bundle)) &&
+            now >= nextVisibilityRepair
+    }
+
+    func repairConfirmedVisibility(bundle: String, at now: TimeInterval) {
+        guard canRepairVisibility(bundle: bundle, at: now) else { return }
+        nextVisibilityRepair = now + 60
+        Self.logger.notice("assessment reassert=true reason=confirmed-visible")
+        scheduleAssertion(force: true)
+    }
+
+    /// Stage direct changes locally. A failed replacement must not erase a
+    /// previously confirmed choice or roll back a newer request.
     func changeVisibility(_ changes: [String: Bool], observedBundles: Set<String>) async
         -> [String: Result<Void, Error>] {
         guard canActivate else {
             let error = Failure(message: LocalizedMessage("当前 macOS 未提供可用的原生菜单栏隐藏后端。选择已保留。"))
-            return Dictionary(uniqueKeysWithValues: changes.keys.map { ($0, .failure(error)) })
+            return changes.mapValues { _ in .failure(error) }
         }
-        pendingActivation?.cancel()
-        pendingActivation = nil
-        generation += 1
-        let nextGeneration = generation
-        self.observedBundles.formUnion(observedBundles.filter(Self.isApplicationBundle))
-        var nextHidden = hiddenBundles
-        for (bundle, hidden) in changes {
-            guard Self.isApplicationBundle(bundle) else { continue }
-            ownedBundles.insert(bundle)
+        updateInventory(observedBundles)
+        var next = ownership
+        for (bundle, hidden) in changes where Self.isApplicationBundle(bundle) {
+            next.revealedBundles.remove(bundle)
             if hidden {
-                nextHidden.insert(bundle)
-                revealedBundles.remove(bundle)
+                next.ownedBundles.insert(bundle)
+                next.hiddenBundles.insert(bundle)
             } else {
-                nextHidden.remove(bundle)
-                revealedBundles.remove(bundle)
-                ownedBundles.remove(bundle)
+                next.ownedBundles.remove(bundle)
+                next.hiddenBundles.remove(bundle)
             }
         }
-        hiddenBundles = nextHidden
         do {
-            try await applyAssertion(generation: nextGeneration)
-            lastError = nil
-            return Dictionary(uniqueKeysWithValues: changes.keys.map { ($0, .success(())) })
+            try await replaceOwnership(next)
+            return changes.mapValues { _ in .success(()) }
         } catch {
-            lastError = error.localizedMessage
-            invalidate()
-            let failure = error as NSError
-            return Dictionary(uniqueKeysWithValues: changes.keys.map { ($0, .failure(failure)) })
+            return changes.mapValues { _ in .failure(error) }
         }
     }
 
-    /// A panel action needs one target visible while the rest remain hidden.
-    /// Keep the current assertion until the replacement is active: invalidating
-    /// it first would make every application visible during the native action.
     func temporarilyReveal(bundle: String) async throws {
-        guard canActivate, ownedBundles.contains(bundle) else {
+        guard canActivate, isManaged(bundle: bundle) else {
             throw Failure(message: LocalizedMessage("此应用的隐藏开关不由 Menu Tidy 管理，未改变系统显示设置。"))
         }
-        pendingActivation?.cancel()
-        pendingActivation = nil
-        generation += 1
-        let nextGeneration = generation
-        let previousHiddenBundles = hiddenBundles
-        let previousRevealedBundles = revealedBundles
-        hiddenBundles.remove(bundle)
-        revealedBundles.insert(bundle)
-        do {
-            try await applyAssertion(generation: nextGeneration)
-            lastError = nil
-        } catch {
-            hiddenBundles = previousHiddenBundles
-            revealedBundles = previousRevealedBundles
-            lastError = error.localizedMessage
-            throw error
-        }
+        var next = ownership
+        next.hiddenBundles.remove(bundle)
+        next.revealedBundles.insert(bundle)
+        try await replaceOwnership(next)
     }
 
     func rehide(bundle: String) {
-        guard canActivate, ownedBundles.contains(bundle) else { return }
-        revealedBundles.remove(bundle)
-        hiddenBundles.insert(bundle)
+        guard canActivate, isManaged(bundle: bundle) else { return }
+        generation += 1
+        ownership.revealedBundles.remove(bundle)
+        ownership.hiddenBundles.insert(bundle)
         scheduleAssertion()
     }
 
     func restore(bundle: String) {
-        guard ownedBundles.contains(bundle) else { return }
-        revealedBundles.remove(bundle)
-        hiddenBundles.remove(bundle)
-        ownedBundles.remove(bundle)
+        guard isManaged(bundle: bundle) else { return }
+        ownership.revealedBundles.remove(bundle)
+        ownership.hiddenBundles.remove(bundle)
+        ownership.ownedBundles.remove(bundle)
         if hiddenBundles.isEmpty {
             invalidate()
         } else {
+            generation += 1
             scheduleAssertion()
         }
     }
 
     func restoreAll() {
-        pendingActivation?.cancel()
-        pendingActivation = nil
-        generation += 1
-        hiddenBundles.removeAll()
-        revealedBundles.removeAll()
-        ownedBundles.removeAll()
+        ownership.reconcile(desiredHiddenBundles: [])
         invalidate()
     }
 
     func invalidate() {
-        pendingActivation?.cancel()
-        pendingActivation = nil
-        generation += 1
+        supersedePendingActivation()
+        pendingObservations.removeAll()
+        observedBundles.removeAll()
+        forceNextActivation = false
+        nextVisibilityRepair = -TimeInterval.infinity
+        retryAttempt = 0
         releaseAssertion()
         lastError = nil
     }
 
-    /// Wait for a re-hide scheduled by a synchronous cleanup path. Initial
-    /// application changes already await their own activation directly.
+    private func supersedePendingActivation() {
+        generation += 1
+        pendingActivation?.cancel()
+        pendingActivation = nil
+        queued = false
+        retry?.task.cancel()
+        retry = nil
+    }
+
     func waitForPendingActivation() async throws {
-        guard let pendingActivation else { return }
-        self.pendingActivation = nil
-        try await pendingActivation.value
+        while let task = pendingActivation {
+            let request = generation
+            let result = await task.result
+            if pendingActivation == task {
+                pendingActivation = nil
+            } else if generation != request {
+                continue
+            }
+            // Another waiter can consume the shared handle first. Everyone
+            // waiting on this same intent must still receive its error.
+            return try result.get()
+        }
     }
 
     static func allowedBundleIdentifiers(ownBundle: String,
@@ -253,40 +332,148 @@ final class NativeMenuBarAssessmentStore {
         return persisted.subtracting(recovering)
     }
 
-    private func scheduleAssertion() {
-        guard canActivate else { return }
-        pendingActivation?.cancel()
-        generation += 1
-        let taskGeneration = generation
-        let task = Task { @MainActor [weak self] in
+    // Coalesce from the first notification so sustained launch/exit traffic
+    // cannot postpone the update indefinitely. Read the latest intent only
+    // after the preceding activation has finished, including its cleanup.
+    private func scheduleAssertion(force: Bool = false) {
+        guard canActivate, !suspended else { return }
+        forceNextActivation = forceNextActivation || force
+        guard !queued else { return }
+        queued = true
+        pendingActivation = Task { @MainActor [weak self] in
+            try await Task.sleep(for: .milliseconds(50))
             guard let self else { return }
-            try await self.applyAssertion(generation: taskGeneration)
+            while let previous = self.inFlight {
+                _ = await previous.task.result
+                try Task.checkCancellation()
+            }
+            try Task.checkCancellation()
+            self.queued = false
+            try await self.activate(self.ownership, scheduled: true)
         }
-        pendingActivation = task
     }
 
-    private func applyAssertion(generation requestedGeneration: Int) async throws {
-        guard requestedGeneration == generation, !hiddenBundles.isEmpty else {
-            if hiddenBundles.isEmpty { releaseAssertion() }
+    private func replaceOwnership(_ next: NativeMenuBarAssessmentOwnership) async throws {
+        try Task.checkCancellation()
+        guard !suspended else { throw CancellationError() }
+        supersedePendingActivation()
+        try await activate(next, scheduled: false)
+    }
+
+    private func activate(_ next: NativeMenuBarAssessmentOwnership, scheduled: Bool) async throws {
+        // Reserve the slot before waiting. A refresh queued during the wait
+        // must observe the outcome of this direct request, not race it.
+        let previous = inFlight
+        let request = generation
+        let task = Task { @MainActor in
+            defer {
+                if inFlight?.generation == request { inFlight = nil }
+            }
+            if let previous { _ = await previous.task.result }
+            guard request == generation else { throw CancellationError() }
+            let force = forceNextActivation
+            forceNextActivation = false
+            do {
+                try await applyAssertion(next, generation: request, force: force)
+                let recovered = lastError != nil
+                ownership = next
+                committedHiddenBundles = next.hiddenBundles
+                retry?.task.cancel()
+                retry = nil
+                retryAttempt = 0
+                lastError = nil
+                if recovered { didRecover?() }
+            } catch {
+                guard request == generation else { throw CancellationError() }
+                // A failed wake/display repair cannot be satisfied by a
+                // no-op refresh of the previously committed list.
+                forceNextActivation = forceNextActivation || force
+                lastError = error.localizedMessage
+                Self.logger.error("assessment activationFailed=true scheduled=\(scheduled) retained=\(self.isActive) hiddenBundles=\(self.committedHiddenBundles.count)")
+                if scheduled || hiddenBundles != committedHiddenBundles || force {
+                    scheduleRetry()
+                }
+                throw error
+            }
+        }
+        inFlight = (request, task)
+        try await task.value
+    }
+
+    // Never poll a healthy list. After the quick attempts, keep one slow
+    // retry only while saved visibility is unfulfilled or the agent lost
+    // its restriction. A rejected direct edit is not a new saved intent.
+    private func scheduleRetry() {
+        guard !suspended, retry == nil, !hiddenBundles.isEmpty else { return }
+        let slow = retryAttempt >= retryDelays.count
+        guard !slow || needsRecovery else { return }
+        let delay = slow ? recoveryDelay : retryDelays[retryAttempt]
+        if !slow { retryAttempt += 1 }
+        let task = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.retry = nil
+            self.scheduleAssertion()
+        }
+        retry = (task, slow)
+    }
+
+    private func applyAssertion(_ next: NativeMenuBarAssessmentOwnership, generation request: Int,
+                                force: Bool) async throws {
+        let hidden = next.hiddenBundles
+        let observations = observedBundles.union(pendingObservations).union(next.revealedBundles)
+        pendingObservations.removeAll()
+        guard !hidden.isEmpty else {
+            releaseAssertion()
             return
         }
-        let own = Bundle.main.bundleIdentifier ?? "dev.hdh.MenuTidy"
-        let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-        let allowed = Self.allowedBundleIdentifiers(ownBundle: own,
-            observedBundles: observedBundles, runningBundles: running,
-            hiddenBundles: hiddenBundles)
-        let nextConfiguration = try makeConfiguration(allowed: allowed.sorted())
-        let nextAssertion = try await activateWithTimeout(configuration: nextConfiguration)
-        guard requestedGeneration == generation, !hiddenBundles.isEmpty else {
-            nextAssertion.perform(NSSelectorFromString(Self.invalidationSelector))
-            return
+        var allowed = Self.allowedBundleIdentifiers(ownBundle: Bundle.main.bundleIdentifier ?? "dev.hdh.MenuTidy",
+            observedBundles: observations, runningBundles: runningBundles(), hiddenBundles: hidden)
+        // Keep a small set of exited helpers to avoid reconnecting on every
+        // relaunch. Discard the entire surplus on overflow or forced rebuild.
+        // Live owners and this scan's observations are never capacity-limited.
+        if !force, isActive {
+            let idle = allowedBundles.subtracting(allowed).subtracting(hidden)
+            if idle.count <= Self.idleBundleLimit { allowed.formUnion(idle) }
+            if allowed == allowedBundles { return }
+        }
+        let candidate = try makeAssertion(allowed: allowed)
+        try await activateWithTimeout(candidate)
+        guard request == generation else {
+            candidate.invalidate()
+            throw CancellationError()
         }
         let previous = assertion
-        assertion = nextAssertion
-        configuration = nextConfiguration
+        assertion = candidate
         allowedBundles = allowed
-        previous?.perform(NSSelectorFromString(Self.invalidationSelector))
-        Self.logger.notice("assessment active=true allowedBundles=\(allowed.count) hiddenBundles=\(self.hiddenBundles.count)")
+        previous?.invalidate()
+        Self.logger.notice("assessment active=true allowedBundles=\(allowed.count) hiddenBundles=\(hidden.count)")
+    }
+
+    private func makeAssertion(allowed: Set<String>) throws -> Assertion {
+        #if DEBUG
+        if let testAssertion { return try testAssertion(allowed) }
+        #endif
+        guard let assertionClass else {
+            throw Failure(message: LocalizedMessage("无法创建 macOS 菜单栏原生显示断言。"))
+        }
+        let configuration = try makeConfiguration(allowed: allowed.sorted())
+        let assertion = assertionClass.init()
+        let selector = NSSelectorFromString(Self.activationSelector)
+        typealias Activate = @convention(c) (AnyObject, Selector, AnyObject,
+            @escaping @convention(block) (NSError?) -> Void) -> Void
+        let activate = unsafeBitCast(assertion.method(for: selector), to: Activate.self)
+        return Assertion(activate: { completion in
+            activate(assertion, selector, configuration) { error in
+                DispatchQueue.main.async { completion(error) }
+            }
+        }, invalidate: {
+            assertion.perform(NSSelectorFromString(Self.invalidationSelector))
+        }, invalidateLate: { [weak assertion] in
+            // The native object can own its completion block. Keep only a
+            // weak handle there, so a missing reply cannot create a cycle.
+            assertion?.perform(NSSelectorFromString(Self.invalidationSelector))
+        })
     }
 
     private func makeConfiguration(allowed: [String]) throws -> NSObject {
@@ -307,49 +494,51 @@ final class NativeMenuBarAssessmentStore {
         return configuration
     }
 
-    private final class ActivationState: @unchecked Sendable {
+    @MainActor
+    private final class ActivationState {
         var completed = false
+        var discardLateSuccess: (() -> Void)?
     }
 
-    private final class ObjectReference: @unchecked Sendable {
-        let value: NSObject
-        init(_ value: NSObject) { self.value = value }
-    }
-
-    private func activateWithTimeout(configuration: NSObject) async throws -> NSObject {
-        guard let assertionClass else {
-            throw Failure(message: LocalizedMessage("无法创建 macOS 菜单栏原生显示断言。"))
-        }
-        let assertion = assertionClass.init()
-        let selector = NSSelectorFromString(Self.activationSelector)
-        let result: ObjectReference = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ObjectReference, Error>) in
+    private func activateWithTimeout(_ candidate: Assertion) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let state = ActivationState()
-            let timeout = DispatchWorkItem {
+            let timeout = Task { @MainActor [activationTimeout] in
+                do { try await Task.sleep(for: activationTimeout) } catch { return }
                 guard !state.completed else { return }
                 state.completed = true
+                state.discardLateSuccess = candidate.invalidateLate
+                candidate.invalidate()
+                Self.logger.error("assessment activationTimedOut=true candidateInvalidated=true")
                 continuation.resume(throwing: Failure(message: LocalizedMessage("macOS 菜单栏原生显示后端响应超时，选择已保留。")))
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: timeout)
-            typealias Activate = @convention(c) (AnyObject, Selector, AnyObject,
-                @escaping @convention(block) (NSError?) -> Void) -> Void
-            let activate = unsafeBitCast(assertion.method(for: selector), to: Activate.self)
-            activate(assertion, selector, configuration) { error in
-                DispatchQueue.main.async {
-                    guard !state.completed else { return }
-                    state.completed = true
-                    timeout.cancel()
-                    if let error { continuation.resume(throwing: error) }
-                    else { continuation.resume(returning: ObjectReference(assertion)) }
+            candidate.activate { [weak candidate] error in
+                timeout.cancel()
+                guard !state.completed else {
+                    // A late success can re-establish a session that was
+                    // invalidated while its XPC request was outstanding.
+                    if error == nil, let discard = state.discardLateSuccess {
+                        discard()
+                        Self.logger.notice("assessment lateActivationDiscarded=true")
+                    }
+                    state.discardLateSuccess = nil
+                    return
+                }
+                state.completed = true
+                if let error {
+                    candidate?.invalidate()
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
                 }
             }
         }
-        return result.value
     }
 
     private func releaseAssertion() {
-        assertion?.perform(NSSelectorFromString(Self.invalidationSelector))
+        assertion?.invalidate()
         assertion = nil
-        configuration = nil
+        committedHiddenBundles.removeAll()
         allowedBundles.removeAll()
     }
 

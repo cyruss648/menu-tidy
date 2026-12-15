@@ -6,6 +6,50 @@ import XCTest
 
 final class LaunchDiscoveryIntegrationTests: XCTestCase {
     @MainActor
+    func testHelperLaunchCannotRevealAnAlreadyObservedHiddenOwner() async throws {
+        let f = try Fixture(); defer { f.dispose() }
+        f.system.nativeAssessmentAuthoritative = true
+        f.system.snapshots = [f.snapshot]
+        f.model.noteRunningApplications([f.owner])
+        f.model.refreshMenuItems()
+        await f.model.waitForTestingOperations()
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+
+        for epoch in 1...30 {
+            let helper = MenuBarOwner(pid: 10002, bundleIdentifier: f.bundle, name: "Helper",
+                launchTime: 100 + Double(epoch))
+            f.model.noteRunningApplications([f.owner, helper])
+            XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+            f.model.noteRunningApplications([f.owner])
+        }
+        XCTAssertTrue(f.system.restoredBundles.isEmpty)
+    }
+
+    @MainActor
+    func testSavedRelaunchGetsDiscoveryWindowUntilNewItemIsObserved() async throws {
+        let f = try Fixture(); defer { f.dispose() }
+        f.system.nativeAssessmentAuthoritative = true
+        f.model.noteRunningApplications([])
+        f.model.noteRunningApplications([f.owner])
+        XCTAssertTrue(f.model.desiredNativeAssessmentBundles.isEmpty)
+        try await f.fire(101)
+        XCTAssertTrue(f.model.desiredNativeAssessmentBundles.isEmpty)
+        f.system.snapshots = [f.snapshot]
+        try await f.fire(103)
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+    }
+
+    @MainActor
+    func testPanelRevealDoesNotRemovePersistedBundleFromRehideIntent() throws {
+        let f = try Fixture(); defer { f.dispose() }
+        f.system.nativeAssessmentAuthoritative = true
+        f.system.revealedBundles = [f.bundle]
+        f.model.noteApplicationLaunch(f.owner)
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+        XCTAssertTrue(f.model.hiddenApplicationDiscoveryBundles.isEmpty)
+    }
+
+    @MainActor
     func testShortLivedUnconfiguredProcessesCancelDiscoveryWithoutScanning() async throws {
         let f = try Fixture(); defer { f.dispose() }
         var scans = 0
@@ -578,6 +622,26 @@ final class LaunchDiscoveryIntegrationTests: XCTestCase {
         XCTAssertNotNil(fixture.system.maintenanceTimer)
         try await fixture.drainDisplayAssessmentReassertions()
         XCTAssertNil(fixture.system.maintenanceTimer)
+    }
+
+    @MainActor
+    func testRepeatedFailedDisplayScansCannotLeaveTheAssessmentReleased() async throws {
+        let f = try Fixture(); defer { f.dispose() }
+        f.system.nativeAssessmentAuthoritative = true
+        f.system.runningBundles = [f.bundle]
+        f.system.snapshots = [f.snapshot]
+        f.model.refreshMenuItems()
+        await f.model.waitForTestingOperations()
+        f.system.beforeScan = { throw MenuBarAccessError.scanTimedOut(scannedOwners: 0, totalOwners: 1, elapsed: 1) }
+        f.model.screenLayoutDidChange()
+        for now in [102.0, 104, 109, 121] { try await f.fire(now) }
+        XCTAssertEqual(f.system.displayAssessmentReleases, 1)
+        XCTAssertEqual(f.system.displayAssessmentRefreshes, 1)
+        XCTAssertEqual(f.system.allowed[f.bundle], false)
+        XCTAssertEqual(f.model.desiredNativeAssessmentBundles, [f.bundle])
+        f.system.beforeScan = nil
+        try await f.drainDisplayAssessmentReassertions()
+        XCTAssertNil(f.system.maintenanceTimer)
     }
 
     @MainActor
