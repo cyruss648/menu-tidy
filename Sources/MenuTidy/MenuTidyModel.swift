@@ -390,6 +390,21 @@ final class MenuTidyModel: ObservableObject {
         let identity: ObservedItemGroupHistory.Identity
     }
     private var interruptedNativePanelRecoveries: [NativeVisibilityTarget: InterruptedNativePanelRecovery] = [:]
+    private struct PendingNativePresentationRecovery {
+        let id: String
+        let identity: ObservedItemGroupHistory.Identity
+        let target: NativeVisibilityTarget
+        let baseline: MenuBarPresentationBaseline
+        let warning: LocalizedMessage
+        let sessionGeneration: Int
+        let layoutGeneration: Int
+        var startedAt: TimeInterval
+        var nextCheck: Int
+        var closedReadings: Int
+    }
+    private static let pendingNativePresentationDelays: [TimeInterval] = [1, 2, 5, 10, 20, 40]
+    private var pendingNativePresentationRecovery: PendingNativePresentationRecovery?
+    private var pendingNativePresentationRecoveryTask: Task<Void, Never>?
     private enum PendingPanelActionKind { case nativeItem(useNativeAction: Bool), application }
     private struct PendingPanelAction {
         let id: String
@@ -902,6 +917,8 @@ final class MenuTidyModel: ObservableObject {
         await trayPlacementTask?.value
         await panelActivationTask?.value
         await workTask?.value
+        await pendingNativePresentationRecoveryTask?.value
+        await workTask?.value
     }
 
     func setDesktopSessionAvailableForTesting(_ available: Bool) {
@@ -1135,6 +1152,7 @@ final class MenuTidyModel: ObservableObject {
         periodicPendingApplicationGeneration += 1
         periodicPendingApplicationDue = nil
         if !available {
+            cancelPendingNativePresentationRecovery()
             cancelStartupReadiness()
             screenLayoutRecoveryDue = nil
             screenLayoutAssessmentReassertionDue = nil
@@ -1408,7 +1426,11 @@ final class MenuTidyModel: ObservableObject {
                 max($0, lastRecoveryCheck + BackgroundMaintenanceSchedule.interactionInterval)
             } : nil,
             screenLayoutRecoveryDue,
-            screenLayoutAssessmentReassertionDue
+            screenLayoutAssessmentReassertionDue,
+            pendingNativePresentationRecovery.map { pending in
+                pending.startedAt + Self.pendingNativePresentationDelays[min(pending.nextCheck,
+                    Self.pendingNativePresentationDelays.count - 1)]
+            }
         ].compactMap { $0 }.min() : nil
         guard let delay = BackgroundMaintenanceSchedule.nextDelay(at: now,
             autoCollapseDue: !sessionResumePending && monitorsAutoCollapse ? lastAutoCollapseCheck + BackgroundMaintenanceSchedule.interactionInterval : nil,
@@ -1444,6 +1466,10 @@ final class MenuTidyModel: ObservableObject {
         let now = maintenanceUptime
         if sessionResumePending {
             runSessionResume(at: now)
+            rescheduleMaintenanceTimer()
+            return
+        }
+        if runPendingNativePresentationRecoveryIfDue(at: now) {
             rescheduleMaintenanceTimer()
             return
         }
@@ -1908,6 +1934,7 @@ final class MenuTidyModel: ObservableObject {
 
     func retryPositionRecovery() {
         if isUIPreview { positionRecoveryMessage = nil; return }
+        cancelPendingNativePresentationRecovery()
         guard !isApplying, !isRefreshing, !isActivatingPanelItem, !isRecoveringPositions else { return }
         if usesNativeVisibility && !needsLegacyPositionRecovery {
             trayConnectionAttempts.removeAll()
@@ -2192,6 +2219,9 @@ final class MenuTidyModel: ObservableObject {
                     }
                 }
                 self.scheduleMenuBarClientRecoveryIfNeeded()
+                if scanSucceeded && !Task.isCancelled {
+                    self.startPendingNativePresentationRecoveryIfDue(at: self.maintenanceUptime)
+                }
             }
             do {
                 try await self.awaitPassiveCaptureBeforeOperation()
@@ -5549,6 +5579,7 @@ final class MenuTidyModel: ObservableObject {
             var nativeRevealedIdentity: ObservedItemGroupHistory.Identity?
             var actionIdentity: ObservedItemGroupHistory.Identity?
             var presentation: MenuBarItemPresentation?
+            var unconfirmedBaseline: MenuBarPresentationBaseline?
             var revealVerified = false
             var pressAttempted = false
             var presentationClosed = false
@@ -5634,6 +5665,7 @@ final class MenuTidyModel: ObservableObject {
                 try self.requireDesktopSession(generation: sessionGeneration)
                 pressAttempted = true
                 presentation = try await self.pressPanelItem(id: dispatchID, baseline: baseline)
+                if presentation == nil { unconfirmedBaseline = baseline }
                 try self.requireDesktopSession(generation: sessionGeneration)
                 try Task.checkCancellation()
                 if let presentation {
@@ -5726,12 +5758,21 @@ final class MenuTidyModel: ObservableObject {
                         return false
                     }
                     guard self.ensureDesktopSessionAvailable(), sessionGeneration == self.desktopSessionGeneration else { return false }
-                    return await self.panelHasVisiblePresentation(id: dispatchID, identity: actionIdentity) == false
+                    return await self.panelHasVisiblePresentation(id: dispatchID, identity: actionIdentity,
+                        baseline: unconfirmedBaseline) == false
                 }
                 canRestore = await checkClosure.value
                 if !canRestore, self.ensureDesktopSessionAvailable(), sessionGeneration == self.desktopSessionGeneration {
                     if !self.usesNativeVisibility { self.positionLayoutRecoveryNeeded = true }
-                    self.positionRecoveryMessage = LocalizedMessage("目标界面尚未确认关闭。图标保留可见，关闭后可重试恢复位置。")
+                    let warning = LocalizedMessage("目标界面尚未确认关闭。图标保留可见，关闭后可重试恢复位置。")
+                    self.positionRecoveryMessage = warning
+                    if let target = nativeRevealedTarget, let identity = nativeRevealedIdentity,
+                       let baseline = unconfirmedBaseline, !presentationClosed {
+                        self.schedulePendingNativePresentationRecovery(id: dispatchID, identity: identity,
+                            target: target, baseline: baseline, warning: warning,
+                            sessionGeneration: sessionGeneration, layoutGeneration: self.screenLayoutGeneration,
+                            startedAt: self.maintenanceUptime)
+                    }
                 }
             }
             if let presentation { await self.access.discardPresentation(presentation) }
@@ -5871,6 +5912,125 @@ final class MenuTidyModel: ObservableObject {
         panelActivationTask?.cancel()
     }
 
+    private func schedulePendingNativePresentationRecovery(id: String,
+        identity: ObservedItemGroupHistory.Identity, target: NativeVisibilityTarget,
+        baseline: MenuBarPresentationBaseline, warning: LocalizedMessage,
+        sessionGeneration: Int, layoutGeneration: Int, startedAt: TimeInterval) {
+        guard pendingNativePresentationRecovery == nil, !stopping, !preparingToTerminate else { return }
+        pendingNativePresentationRecovery = PendingNativePresentationRecovery(
+            id: id, identity: identity, target: target, baseline: baseline, warning: warning,
+            sessionGeneration: sessionGeneration, layoutGeneration: layoutGeneration,
+            startedAt: startedAt, nextCheck: 0, closedReadings: 0)
+        Self.diagnosticLogger.notice("backgroundItemAction delayedRecoveryScheduled=true firstDueSeconds=1")
+        rescheduleMaintenanceTimer()
+        startPendingNativePresentationRecoveryIfDue(at: maintenanceUptime)
+    }
+
+    private func cancelPendingNativePresentationRecovery() {
+        pendingNativePresentationRecovery = nil
+        pendingNativePresentationRecoveryTask?.cancel()
+        pendingNativePresentationRecoveryTask = nil
+        rescheduleMaintenanceTimer()
+    }
+
+    @discardableResult
+    private func runPendingNativePresentationRecoveryIfDue(at now: TimeInterval) -> Bool {
+        guard pendingNativePresentationRecovery != nil else { return false }
+        startPendingNativePresentationRecoveryIfDue(at: now)
+        return pendingNativePresentationRecoveryTask != nil
+    }
+
+    private func startPendingNativePresentationRecoveryIfDue(at now: TimeInterval) {
+        if panelInteractionBusy, var pending = pendingNativePresentationRecovery,
+           now >= pending.startedAt + Self.pendingNativePresentationDelays[min(pending.nextCheck,
+               Self.pendingNativePresentationDelays.count - 1)] {
+            pending.startedAt = now
+            pendingNativePresentationRecovery = pending
+            return
+        }
+        guard pendingNativePresentationRecoveryTask == nil,
+              var pending = pendingNativePresentationRecovery,
+              pending.nextCheck < Self.pendingNativePresentationDelays.count,
+              now >= pending.startedAt + Self.pendingNativePresentationDelays[pending.nextCheck],
+              !panelInteractionBusy, !sessionResumePending else { return }
+        pending.nextCheck += 1
+        pendingNativePresentationRecovery = pending
+        let token = pending.baseline.token
+        pendingNativePresentationRecoveryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.pendingNativePresentationRecoveryTask = nil; self.rescheduleMaintenanceTimer() }
+            await self.performPendingNativePresentationRecovery(token: token)
+        }
+    }
+
+    private func pendingNativePresentationStillValid(_ pending: PendingNativePresentationRecovery) -> Bool {
+        guard ensureDesktopSessionAvailable(), !stopping, !preparingToTerminate,
+              pending.sessionGeneration == desktopSessionGeneration,
+              pending.layoutGeneration == screenLayoutGeneration,
+              positionRecoveryMessage == pending.warning, nativeRecoveryIssue == nil,
+              nativeTargetIsManaged(pending.target), nativeTargetIsRevealed(pending.target),
+              latestNativeGroup(id: pending.id, target: pending.target) != .visible,
+              ownerIsCurrent(pending.identity) else { return false }
+        guard let source = snapshots.first(where: { observedItemIdentity($0) == pending.identity }) else { return false }
+        if case .application = pending.target { return source.bundleIdentifier == pending.identity.bundleIdentifier }
+        return source.id == pending.id
+    }
+
+    private func performPendingNativePresentationRecovery(token: UUID) async {
+        guard let pending = pendingNativePresentationRecovery,
+              pending.baseline.token == token,
+              pendingNativePresentationStillValid(pending) else {
+            if pendingNativePresentationRecovery?.baseline.token == token { pendingNativePresentationRecovery = nil }
+            return
+        }
+        let observed = await panelHasVisiblePresentation(id: pending.id, identity: pending.identity,
+            baseline: pending.baseline)
+        guard var current = pendingNativePresentationRecovery,
+              current.baseline.token == token,
+              pendingNativePresentationStillValid(current) else {
+            if pendingNativePresentationRecovery?.baseline.token == token { pendingNativePresentationRecovery = nil }
+            return
+        }
+        guard observed == false else {
+            current.closedReadings = 0
+            pendingNativePresentationRecovery = current.nextCheck < Self.pendingNativePresentationDelays.count ? current : nil
+            return
+        }
+
+        current.closedReadings += 1
+        guard current.closedReadings >= 2 else {
+            pendingNativePresentationRecovery = current.nextCheck < Self.pendingNativePresentationDelays.count ? current : nil
+            return
+        }
+        do {
+            try rehideNativeTarget(current.target)
+            try await waitForNativeVisibility(id: current.id, target: current.target,
+                identity: current.identity, visible: false)
+            guard ensureDesktopSessionAvailable(), current.sessionGeneration == desktopSessionGeneration,
+                  current.layoutGeneration == screenLayoutGeneration else { throw CancellationError() }
+            let recoveredID = snapshots.first(where: { observedItemIdentity($0) == current.identity })?.id ?? current.id
+            let group = latestNativeGroup(id: recoveredID, target: current.target)
+            nativeVisibilityEvidence[recoveredID] = NativeVisibilityEvidence(identity: current.identity,
+                target: current.target, group: group)
+            actualGroups[recoveredID] = group
+            if positionRecoveryMessage == current.warning { positionRecoveryMessage = nil }
+            if trayItemErrors[recoveredID] == current.warning { trayItemErrors.removeValue(forKey: recoveredID) }
+            if panelActivationError == current.warning { panelActivationError = nil }
+            rebuildRows()
+            pendingNativePresentationRecovery = nil
+            Self.diagnosticLogger.notice("backgroundItemAction delayedRecoveryCompleted=true closedReadings=2")
+        } catch is CancellationError {
+            if current.sessionGeneration == desktopSessionGeneration && !stopping && !preparingToTerminate {
+                pendingNativePresentationRecovery = nil
+            }
+        } catch {
+            let message = LocalizedMessage("图标显示状态尚未恢复：\(error.localizedMessage)")
+            if positionRecoveryMessage == current.warning { positionRecoveryMessage = message }
+            if trayItemErrors[current.id] == current.warning { trayItemErrors[current.id] = message }
+            pendingNativePresentationRecovery = nil
+        }
+    }
+
     private func deferNativePanelRecovery(id: String, target: NativeVisibilityTarget,
                                          identity: ObservedItemGroupHistory.Identity) {
         let alreadyPending = interruptedNativePanelRecoveries[target] != nil
@@ -5979,7 +6139,8 @@ final class MenuTidyModel: ObservableObject {
     }
 
     private func panelHasVisiblePresentation(id: String,
-                                             identity: ObservedItemGroupHistory.Identity?) async -> Bool? {
+                                             identity: ObservedItemGroupHistory.Identity?,
+                                             baseline: MenuBarPresentationBaseline? = nil) async -> Bool? {
         if let identity, panelItemOwnerHasEnded(identity) { return false }
         let visible: Bool?
         if let testingEnvironment {
@@ -5987,7 +6148,7 @@ final class MenuTidyModel: ObservableObject {
             if let check = testingEnvironment.panelHasVisiblePresentation { visible = await check() }
             else { visible = false }
         } else {
-            visible = await access.hasVisiblePresentation(id: id)
+            visible = await access.hasVisiblePresentation(id: id, baseline: baseline)
         }
         if let identity, panelItemOwnerHasEnded(identity) { return false }
         return visible
@@ -6303,6 +6464,7 @@ final class MenuTidyModel: ObservableObject {
 
     func screenLayoutDidChange() {
         guard !stopping, !preparingToTerminate else { return }
+        cancelPendingNativePresentationRecovery()
         if usesNativeVisibility {
             cancelStartupReadiness()
             screenLayoutGeneration += 1
@@ -6577,6 +6739,7 @@ final class MenuTidyModel: ObservableObject {
 
     func prepareForTermination(commitRelaunch: (() -> Bool)? = nil) async -> Bool {
         if isUIPreview { return true }
+        cancelPendingNativePresentationRecovery()
         cancelStartupReadiness()
         preparingToTerminate = true
         // Hold the shared operation gate across every suspension in cleanup.
@@ -6658,6 +6821,7 @@ final class MenuTidyModel: ObservableObject {
 
     func stop() {
         guard !isUIPreview else { return }
+        cancelPendingNativePresentationRecovery()
         cancelStartupReadiness()
         closeIconPanel()
         controlRouter.stop()
@@ -6881,6 +7045,7 @@ private extension MenuTidyModel {
               !nativeAssessmentActivationPending, nativeRecoveryIssue == nil,
               nativeOwnerRecoveries.pendingTargets.isEmpty, interruptedNativePanelRecoveries.isEmpty,
               !nativeStartupRecoveryAssessmentReleased, !snapshotOwnerKeys.isEmpty else { return nil }
+        guard testingEnvironment != nil || completedStartupInventory else { return [] }
         if let testingEnvironment {
             guard testingEnvironment.nativeAssessmentAuthoritative, testingEnvironment.revealedBundles.isEmpty,
                   preservingInput || testingEnvironment.inputMenu?.managed != true else { return nil }
@@ -7523,6 +7688,7 @@ private extension MenuTidyModel {
         return succeeded
     }
     func restoreAllNativeTargets(releaseAssessment: Bool = true, preserveStartupInput: Bool = false) -> Bool {
+        cancelPendingNativePresentationRecovery()
         if let testingEnvironment {
             if !preserveStartupInput { testingEnvironment.inputMenu?.restore() }
             var succeeded = true

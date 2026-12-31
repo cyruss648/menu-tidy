@@ -166,6 +166,155 @@ final class PanelSessionIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testUnconfirmedPresentationNeedsTwoFreshClosedReadingsToRecoverOnlyItsOwnIcon() async throws {
+        for visible in [true, nil] as [Bool?] {
+            let f = try await Fixture.make(withPeer: true); defer { f.dispose() }
+            let choice = try XCTUnwrap(f.defaults.data(forKey: "nativeTrayChoices.v1"))
+            let peerError = MenuBarAccessError.actionRejected.localizedMessage
+            f.model.recordPanelItemFailure(id: f.peerID, message: peerError)
+            f.system.nativeAssessmentAuthoritative = visible == true
+            let warning = try await f.beginUnconfirmedPresentation(visible)
+            f.system.panelHasVisiblePresentation = { false }
+
+            await f.refresh(at: 100.9)
+            XCTAssertEqual(f.system.panelVisibilityReadCount, 1)
+            await f.refresh(at: 101)
+            XCTAssertEqual(f.system.panelVisibilityReadCount, 2)
+            f.assertStillRevealed(warning)
+            await f.refresh(at: 101.2)
+            XCTAssertEqual(f.system.panelVisibilityReadCount, 2, "A burst of refreshes cannot manufacture a second close")
+            f.assertStillRevealed(warning)
+
+            await f.refresh(at: 103)
+            f.assertRecovered(choice)
+            await f.refresh(at: 108)
+            f.assertRecovered(choice)
+            XCTAssertEqual(f.system.panelVisibilityReadCount, 3)
+            XCTAssertEqual(f.model.trayItemErrors[f.peerID], peerError)
+            XCTAssertEqual(f.system.allowed[f.peerBundle], false)
+            XCTAssertEqual(f.system.managedBundles, [f.bundle, f.peerBundle])
+        }
+    }
+
+    @MainActor
+    func testOpenOrUnreadableRecheckDiscardsThePreviousClosedReading() async throws {
+        for visible in [true, nil] as [Bool?] {
+            let f = try await Fixture.make(); defer { f.dispose() }
+            let choice = try XCTUnwrap(f.defaults.data(forKey: "nativeTrayChoices.v1"))
+            let warning = try await f.beginUnconfirmedPresentation(nil)
+            f.system.panelHasVisiblePresentation = { false }
+            await f.refresh(at: 101)
+            f.assertStillRevealed(warning)
+            f.system.panelHasVisiblePresentation = { visible }
+            await f.refresh(at: 103)
+            f.assertStillRevealed(warning)
+
+            f.system.panelHasVisiblePresentation = { false }
+            await f.refresh(at: 108)
+            XCTAssertEqual(f.system.panelVisibilityReadCount, 4)
+            f.assertStillRevealed(warning)
+            await f.refresh(at: 118)
+            XCTAssertEqual(f.system.panelVisibilityReadCount, 5)
+            f.assertRecovered(choice)
+        }
+    }
+
+    @MainActor
+    func testTimedOutScanCannotSupplyAClosedReadingOrDiscardThePendingReveal() async throws {
+        let f = try await Fixture.make(); defer { f.dispose() }
+        let choice = try XCTUnwrap(f.defaults.data(forKey: "nativeTrayChoices.v1"))
+        let warning = try await f.beginUnconfirmedPresentation(true)
+        f.system.panelHasVisiblePresentation = { false }
+        f.system.beforeScan = { throw MenuBarAccessError.scanTimedOut(scannedOwners: 1, totalOwners: 2, elapsed: 3) }
+        await f.refresh(at: 101)
+        XCTAssertNotNil(f.model.managementError)
+        XCTAssertEqual(f.system.panelVisibilityReadCount, 1)
+        f.assertStillRevealed(warning)
+
+        f.system.beforeScan = nil
+        await f.refresh(at: 103)
+        XCTAssertNil(f.model.managementError)
+        XCTAssertEqual(f.system.panelVisibilityReadCount, 2)
+        f.assertStillRevealed(warning)
+        await f.refresh(at: 108)
+        XCTAssertEqual(f.system.panelVisibilityReadCount, 3)
+        f.assertRecovered(choice)
+    }
+
+    @MainActor
+    func testReplacementOwnerCannotInheritAClosedReadingEvenDuringTheFinalCheck() async throws {
+        for duringCheck in [false, true] {
+            let f = try await Fixture.make(withPeer: true); defer { f.dispose() }
+            let choice = try XCTUnwrap(f.defaults.data(forKey: "nativeTrayChoices.v1"))
+            let warning = try await f.beginUnconfirmedPresentation(nil)
+            f.system.panelHasVisiblePresentation = { false }
+            await f.refresh(at: 101)
+            XCTAssertEqual(f.system.panelVisibilityReadCount, 2)
+            f.assertStillRevealed(warning)
+
+            let replacement = ObservedItemGroupHistory.Identity(id: f.id, pid: 501, bundleIdentifier: f.bundle, launchTime: 20)
+            if duringCheck {
+                f.system.panelHasVisiblePresentation = {
+                    f.system.identities[f.id] = replacement
+                    return false
+                }
+            } else {
+                f.system.identities[f.id] = replacement
+            }
+            await f.refresh(at: 103)
+            XCTAssertEqual(f.system.identities[f.id], replacement)
+            XCTAssertTrue(f.system.rehiddenBundles.isEmpty)
+            XCTAssertEqual(f.system.allowed[f.bundle], true)
+            XCTAssertEqual(f.system.allowed[f.peerBundle], false)
+            XCTAssertFalse(f.system.restoredBundles.contains(f.peerBundle))
+            XCTAssertEqual(f.system.panelPressCount, 1)
+            XCTAssertEqual(f.defaults.data(forKey: "nativeTrayChoices.v1"), choice)
+        }
+    }
+
+    @MainActor
+    func testFailedDelayedRehideKeepsTheRecoveryErrorAndNeverRestoresOtherIcons() async throws {
+        let f = try await Fixture.make(withPeer: true); defer { f.dispose() }
+        let choice = try XCTUnwrap(f.defaults.data(forKey: "nativeTrayChoices.v1"))
+        let warning = try await f.beginUnconfirmedPresentation(true)
+        f.system.panelHasVisiblePresentation = { false }
+        var attempts = 0
+        f.system.beforeRehide = {
+            attempts += 1
+            throw MenuBarAccessError.rejected
+        }
+
+        await f.refresh(at: 101)
+        XCTAssertEqual(attempts, 0)
+        f.assertStillRevealed(warning)
+        await f.refresh(at: 103)
+        XCTAssertEqual(attempts, 1)
+        let error = try XCTUnwrap(f.model.positionRecoveryMessage)
+        XCTAssertNotEqual(error, warning)
+        f.assertStillRevealed(error)
+        XCTAssertEqual(f.system.allowed[f.peerBundle], false)
+        XCTAssertEqual(f.defaults.data(forKey: "nativeTrayChoices.v1"), choice)
+    }
+
+    @MainActor
+    func testMaintenanceRecoversAnUnconfirmedPresentationWithoutScanningOrRepeatingThePress() async throws {
+        let f = try await Fixture.make(); defer { f.dispose() }
+        let choice = try XCTUnwrap(f.defaults.data(forKey: "nativeTrayChoices.v1"))
+        let warning = try await f.beginUnconfirmedPresentation(nil)
+        f.system.panelHasVisiblePresentation = { false }
+        var scans = 0
+        f.system.beforeScan = { scans += 1 }
+
+        try await f.fire(at: 101)
+        XCTAssertEqual(f.system.panelVisibilityReadCount, 2)
+        f.assertStillRevealed(warning)
+        try await f.fire(at: 103)
+        XCTAssertEqual(f.system.panelVisibilityReadCount, 3)
+        f.assertRecovered(choice)
+        XCTAssertEqual(scans, 0, "The maintenance timer only checks the pending presentation")
+    }
+
+    @MainActor
     func testRejectedOrUnsupportedActionStillShowsItsErrorAndDoesNotRepeat() async throws {
         for error in [MenuBarAccessError.actionRejected, .actionUnavailable] {
             let f = try await Fixture.make(); defer { f.dispose() }
@@ -522,30 +671,42 @@ final class PanelSessionIntegrationTests: XCTestCase {
         let suite = "dev.hdh.MenuTidy.tests.panel-session.\(UUID().uuidString)"
         let bundle = "org.example.LockFromMenu"
         let id = "session:lock-menu"
+        let peerBundle = "org.example.Unrelated"
+        let peerID = "session:unrelated"
         let defaults: UserDefaults
         let system = MenuTidyTestEnvironment()
         let model: MenuTidyModel
 
-        private init() throws {
+        private init(withPeer: Bool) throws {
             defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defaults.set(true, forKey: "hasCompletedSetup")
             defaults.set(false, forKey: "shortcutEnabled")
             defaults.set(false, forKey: "startupApplyPending")
             defaults.set(false, forKey: "periodicApplyPending")
-            defaults.set(try JSONEncoder().encode(NativeTrayChoices(existing: [bundle: .collapsible])), forKey: "nativeTrayChoices.v1")
+            var choices: [String: ItemVisibility] = [bundle: .collapsible]
+            if withPeer { choices[peerBundle] = .collapsible }
+            defaults.set(try JSONEncoder().encode(NativeTrayChoices(existing: choices)), forKey: "nativeTrayChoices.v1")
             system.uptime = 100
             system.snapshots = [MenuBarItemSnapshot(id: id, processIdentifier: 501, name: "Lock menu", ownerName: "Lock menu",
                 bundleIdentifier: bundle, frame: CGRect(x: 20, y: 0, width: 22, height: 22), hasReliableGeometry: true,
                 canMove: true, detail: "", persistentIdentity: false, ownIdentifier: nil)]
             system.identities[id] = ObservedItemGroupHistory.Identity(id: id, pid: 501, bundleIdentifier: bundle, launchTime: 10)
+            if withPeer {
+                system.snapshots.append(MenuBarItemSnapshot(id: peerID, processIdentifier: 502, name: "Peer", ownerName: "Peer",
+                    bundleIdentifier: peerBundle, frame: CGRect(x: 50, y: 0, width: 22, height: 22), hasReliableGeometry: true,
+                    canMove: true, detail: "", persistentIdentity: false, ownIdentifier: nil))
+                system.identities[peerID] = ObservedItemGroupHistory.Identity(id: peerID, pid: 502,
+                    bundleIdentifier: peerBundle, launchTime: 10)
+            }
             model = MenuTidyModel(testing: system, defaults: defaults)
         }
 
-        static func make() async throws -> Fixture {
-            let f = try Fixture()
+        static func make(withPeer: Bool = false) async throws -> Fixture {
+            let f = try Fixture(withPeer: withPeer)
             f.model.applyPendingTrayPlacements()
             await f.model.waitForTestingOperations()
             XCTAssertEqual(f.system.allowed[f.bundle], false)
+            if withPeer { XCTAssertEqual(f.system.allowed[f.peerBundle], false) }
             return f
         }
 
@@ -553,6 +714,51 @@ final class PanelSessionIntegrationTests: XCTestCase {
             model.showIconPanelFromControl()
             model.activatePanelItem(id: id, useNativeAction: true)
             await model.waitForTestingOperations()
+        }
+
+        func beginUnconfirmedPresentation(_ visible: Bool?) async throws -> LocalizedMessage {
+            system.panelPressReturnsPresentation = false
+            system.panelHasVisiblePresentation = { visible }
+            await activate()
+            model.closeIconPanel()
+            let warning = try XCTUnwrap(model.positionRecoveryMessage)
+            XCTAssertEqual(system.panelVisibilityReadCount, 1)
+            assertStillRevealed(warning)
+            return warning
+        }
+
+        func refresh(at uptime: TimeInterval) async {
+            system.uptime = uptime
+            model.refreshMenuItems()
+            await model.waitForTestingOperations()
+        }
+
+        func assertStillRevealed(_ warning: LocalizedMessage, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertEqual(model.positionRecoveryMessage, warning, file: file, line: line)
+            XCTAssertEqual(model.trayItemErrors[id], warning, file: file, line: line)
+            XCTAssertFalse(model.trayPlacementSelectionAllowed, file: file, line: line)
+            XCTAssertFalse(model.canAutomaticallyInstallUpdate, file: file, line: line)
+            XCTAssertEqual(system.revealedBundles, [bundle], file: file, line: line)
+            XCTAssertEqual(system.allowed[bundle], true, file: file, line: line)
+            XCTAssertTrue(system.rehiddenBundles.isEmpty, file: file, line: line)
+            XCTAssertTrue(system.restoredBundles.isEmpty, file: file, line: line)
+            XCTAssertEqual(system.panelPressCount, 1, file: file, line: line)
+        }
+
+        func assertRecovered(_ choice: Data, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertNil(model.positionRecoveryMessage, file: file, line: line)
+            XCTAssertNil(model.trayItemErrors[id], file: file, line: line)
+            XCTAssertNil(model.panelActivationError, file: file, line: line)
+            XCTAssertTrue(model.trayPlacementSelectionAllowed, file: file, line: line)
+            XCTAssertTrue(model.canAutomaticallyInstallUpdate, file: file, line: line)
+            XCTAssertEqual(model.trayPlacementGroup(id: id), .collapsible, file: file, line: line)
+            XCTAssertEqual(model.trayPlacementOutstandingCount, 0, file: file, line: line)
+            XCTAssertEqual(system.rehiddenBundles, [bundle], file: file, line: line)
+            XCTAssertTrue(system.revealedBundles.isEmpty, file: file, line: line)
+            XCTAssertTrue(system.restoredBundles.isEmpty, file: file, line: line)
+            XCTAssertEqual(system.allowed[bundle], false, file: file, line: line)
+            XCTAssertEqual(system.panelPressCount, 1, file: file, line: line)
+            XCTAssertEqual(defaults.data(forKey: "nativeTrayChoices.v1"), choice, file: file, line: line)
         }
 
         func lockFromMenu() async {

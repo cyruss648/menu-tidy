@@ -4,6 +4,14 @@ English summaries of the bundled release history. Full implementation details an
 
 ## [Unreleased]
 
+## [0.7.43] - 2026-12-31
+
+- Fixed startup recovery releasing a large set of hidden-item constraints before a high-load Accessibility scan had complete coverage. The first recovery scan now runs without releasing unknown targets, and later retries only rediscover gaps confirmed by that scan.
+- Fixed an unconfirmed native menu action leaving one icon visible indefinitely. A single target is checked read-only at 1, 2, 5, 10, 20 and 40 seconds, and is hidden only after two separate closed observations. An open or unreadable menu, owner change, lock, display change, failed scan, manual recovery or quit cancels the old check without sending the click again or changing other icons.
+- Delayed recovery is bound to the original process lifetime, Accessibility baseline and window metadata. Errors and saved choices remain intact when the target cannot be safely re-hidden.
+
+macOS can still return target-specific Accessibility denial errors during login. Unknown, denied and incomplete reads retain the saved hiding intent and are not treated as successful reads. Upgrading preserves categories, rules and drafts and requires no additional permissions. This release uses the project's self-signed certificate and is not notarized by Apple.
+
 ## [0.7.42] - 2026-12-31
 
 - When you reopen Menu Tidy on a settled desktop, it checks saved apps as hiding starts. If macOS stops reporting an icon after hiding it, a verified source in the same running app can keep its place in the tray without being shown again.

@@ -98,11 +98,57 @@ struct MenuBarVisibilityInspection: Sendable {
 }
 
 struct MenuBarPresentationBaseline: Sendable {
-    fileprivate let token: UUID
+    let token: UUID
     #if DEBUG
     static func testing() -> Self { Self(token: UUID()) }
     #endif
 }
+
+/// Compare only the source process and its explicitly verified delegate.
+/// A custom popup can reuse an existing window without exposing an AX root.
+struct MenuBarPresentationWindows {
+    private struct Window: Equatable {
+        let pid: pid_t
+        let frame: CGRect
+        let layer: Int
+        let alpha: Double
+    }
+
+    private var ids: Set<CGWindowID> = []
+    private var windows: [CGWindowID: Window] = [:]
+    private var complete = true
+
+    init(_ list: [[String: Any]], ownerPIDs: Set<pid_t>) {
+        for info in list {
+            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else {
+                complete = false
+                continue
+            }
+            guard ownerPIDs.contains(pid) else { continue }
+            guard let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  ids.insert(id).inserted, id != kCGNullWindowID,
+                  let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  [frame.origin.x, frame.origin.y, frame.width, frame.height].allSatisfy(\.isFinite),
+                  frame.size.width >= 0, frame.size.height >= 0,
+                  let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, (0...1).contains(alpha) else {
+                complete = false
+                continue
+            }
+            windows[id] = Window(pid: pid, frame: frame, layer: layer, alpha: alpha)
+        }
+    }
+
+    func excludesNewWindows(since before: Self, delayed: Bool) -> Bool {
+        guard ids.isSubset(of: before.ids) else { return false }
+        // Preserve the original immediate comparison. Delayed evidence must
+        // also rule out an old window becoming a new presentation in place.
+        guard delayed else { return true }
+        return complete && before.complete && windows.allSatisfy { before.windows[$0.key] == $0.value }
+    }
+}
+
 struct MenuBarItemPresentation: Sendable {
     enum Kind: Sendable { case menu, window }
     fileprivate let token: UUID
@@ -324,9 +370,12 @@ actor MenuBarAccessibility {
         let owners: [PresentationOwner]
         let nodes: [PresentationNode]
         let visible: [PresentationNode]
-        let ownerWindowIDs: Set<CGWindowID>?
+        let ownerWindows: MenuBarPresentationWindows?
         let authoritativeRoots: Bool
         let expiresAt: TimeInterval
+        let menuBands: [CGRect]
+        // Only for read-only follow-up. Dispatch still expires after ten seconds.
+        let reviewUntil: ContinuousClock.Instant = .now + .seconds(120)
     }
     private struct Presentation {
         let token: UUID
@@ -1570,8 +1619,8 @@ actor MenuBarAccessibility {
         presentation = nil
         presentationBaseline = PresentationBaseline(token: token, entry: entry, owners: owners,
             nodes: probe.nodes, visible: probe.nodes.filter(\.visible),
-            ownerWindowIDs: ownerWindowIDs(owners), authoritativeRoots: probe.authoritativeRoots,
-            expiresAt: ProcessInfo.processInfo.systemUptime + 10)
+            ownerWindows: ownerWindows(owners), authoritativeRoots: probe.authoritativeRoots,
+            expiresAt: ProcessInfo.processInfo.systemUptime + 10, menuBands: menuBands)
         return MenuBarPresentationBaseline(token: token)
     }
 
@@ -1746,42 +1795,57 @@ actor MenuBarAccessibility {
         }
     }
 
+    /// A delayed cleanup from a previous action cannot retire a newer one.
+    func discardPresentationBaseline(_ baseline: MenuBarPresentationBaseline) {
+        if presentationBaseline?.token == baseline.token { presentationBaseline = nil }
+        if lastPresentationBaseline?.token == baseline.token { lastPresentationBaseline = nil }
+    }
+
     /// Post-action evidence relative to that item's own retained baseline.
     /// false is a complete unchanged observation; absence of a baseline, an
     /// unsupported tree, occlusion of a new candidate, or IPC failure is unknown.
-    func hasVisiblePresentation(id: String) -> Bool? {
-        guard AXIsProcessTrusted(), let baseline = lastPresentationBaseline,
-              baseline.entry.snapshot.id == id, livePresentationScopeMatches(baseline.entry, owners: baseline.owners),
-              let current = entries[id], CFEqual(current.element, baseline.entry.element),
+    func hasVisiblePresentation(id: String, baseline requested: MenuBarPresentationBaseline? = nil) -> Bool? {
+        guard let baseline = lastPresentationBaseline, baseline.entry.snapshot.id == id,
+              let current = entries[id], CFEqual(current.element, baseline.entry.element) else { return nil }
+        if let requested {
+            guard requested.token == baseline.token, presentation == nil, !Task.isCancelled,
+                  ContinuousClock.now < baseline.reviewUntil, baseline.menuBands == menuBands,
+                  current.snapshot.canMove, current.accessibilityIdentifier == baseline.entry.accessibilityIdentifier,
+                  !lastOwnerReadFailures.contains(where: { failure in
+                      baseline.owners.contains { $0.identity.pid == failure.owner.pid }
+                  }) else { return nil }
+        }
+        guard AXIsProcessTrusted(), livePresentationScopeMatches(baseline.entry, owners: baseline.owners),
               livePresentationScopeMatches(current, owners: baseline.owners) else { return nil }
         let probe = probePresentations(for: current, owners: baseline.owners)
         guard livePresentationScopeMatches(current, owners: baseline.owners) else { return nil }
+        if requested != nil, Task.isCancelled || ContinuousClock.now >= baseline.reviewUntil { return nil }
         var uncertain = false
         for node in probe.nodes {
             let old = baseline.nodes.first { CFEqual($0.element, node.element) }
             let changed = old == nil || old?.frame != node.frame || old?.backingWindowID != node.backingWindowID ||
+                old?.originalRole != node.originalRole ||
                 (node.visible && old?.visible != true)
             guard changed else { continue }
             if node.visible { return true }
             uncertain = true
         }
         guard probe.complete, probe.authoritativeRoots, baseline.authoritativeRoots else { return nil }
-        guard !uncertain, let before = baseline.ownerWindowIDs,
-              let now = ownerWindowIDs(baseline.owners) else { return nil }
+        guard !uncertain, let before = baseline.ownerWindows,
+              let now = ownerWindows(baseline.owners) else { return nil }
         // A new in-scope on-screen window without an AX counterpart may be a
         // custom popup. Window counts/IDs do not prove its role, so stay unknown.
-        guard now.isSubset(of: before), livePresentationScopeMatches(current, owners: baseline.owners) else { return nil }
+        guard now.excludesNewWindows(since: before, delayed: requested != nil),
+              livePresentationScopeMatches(current, owners: baseline.owners) else { return nil }
+        if requested != nil {
+            guard !Task.isCancelled, ContinuousClock.now < baseline.reviewUntil, AXIsProcessTrusted() else { return nil }
+        }
         return false
     }
 
-    private func ownerWindowIDs(_ owners: [PresentationOwner]) -> Set<CGWindowID>? {
+    private func ownerWindows(_ owners: [PresentationOwner]) -> MenuBarPresentationWindows? {
         guard owners.allSatisfy({ livePresentationOwnerMatches($0) }), let windows = onscreenWindowInfo() else { return nil }
-        let pids = Set(owners.map { $0.identity.pid })
-        return Set(windows.compactMap { info -> CGWindowID? in
-            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  pids.contains(pid) else { return nil }
-            return (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value
-        })
+        return MenuBarPresentationWindows(windows, ownerPIDs: Set(owners.map { $0.identity.pid }))
     }
 
     /// These exact system extras keep their original identity in MenuBarAgent
