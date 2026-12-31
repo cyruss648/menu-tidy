@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import MenuTidyCore
 import XCTest
 @testable import MenuTidy
@@ -194,24 +195,115 @@ final class HiddenItemsPanelLayoutIntegrationTests: XCTestCase {
         let itemID = try XCTUnwrap(fixture.model.panelItems.first?.id)
         fixture.model.recordPanelItemFailure(id: itemID,
             message: "The fixture application did not open. Its settings were preserved. Retry the operation to confirm the result.")
-        try await allowLayoutToSettle()
         let originalWindows = Set(NSApplication.shared.windows.filter(\.isVisible).map(\.windowNumber))
-        fixture.controller.presentation.showsErrorDetails = true
-        try await allowLayoutToSettle()
-        XCTAssertTrue(NSApplication.shared.windows.contains { $0.isVisible && !originalWindows.contains($0.windowNumber) },
+        let details = try await openErrorDetails(fixture, excluding: originalWindows)
+        XCTAssertTrue(details.isVisible && !originalWindows.contains(details.windowNumber),
             "Details must open a real native popover, without replacing the tray")
         XCTAssertEqual(panel.frame, originalFrame)
         XCTAssertTrue(panel.isVisible)
         XCTAssertTrue(fixture.controller.contains(CGPoint(x: -10000, y: -10000)),
             "Reading details must pause idle collapse and let the popover handle outside clicks")
         fixture.model.beginPanelItemOperation(id: itemID, progress: "Retrying fixture item")
-        try await allowLayoutToSettle()
+        XCTAssertTrue(fixture.model.isActivatingPanelItem)
+        XCTAssertNil(fixture.model.panelError)
+        XCTAssertNil(fixture.model.panelActivationError)
+        XCTAssertNil(fixture.model.trayItemErrors[itemID])
+        try await waitForDetailsToClose(details, in: fixture, excluding: originalWindows)
+        XCTAssertFalse(details.isVisible)
+        XCTAssertTrue(panel.isVisible)
         XCTAssertFalse(fixture.controller.presentation.showsErrorDetails)
         XCTAssertFalse(fixture.controller.contains(CGPoint(x: -10000, y: -10000)),
             "Retry must release the popover's interaction hold")
         fixture.model.finishPanelItemOperation()
+        try await assertDetailsStayClosed(details, in: fixture, excluding: originalWindows)
+        XCTAssertTrue(panel.isVisible)
         XCTAssertEqual(panel.frame, originalFrame)
         try assertContentFits(panel)
+    }
+
+    @MainActor
+    func testLateDetailsRequestAfterRetryCannotOpenAnEmptyPopoverOrBlockTheNextError() async throws {
+        let fixture = try await makeFixture(itemCount: 1)
+        defer { fixture.dispose() }
+        fixture.controller.show(model: fixture.model, anchor: fixture.anchor)
+        let panel = try presentedPanel()
+        let itemID = try XCTUnwrap(fixture.model.panelItems.first?.id)
+        let originalWindows = Set(NSApplication.shared.windows.filter(\.isVisible).map(\.windowNumber))
+        fixture.model.recordPanelItemFailure(id: itemID, message: "First fixture error")
+        let details = try await openErrorDetails(fixture, excluding: originalWindows)
+        fixture.model.beginPanelItemOperation(id: itemID, progress: "Retrying fixture item")
+        try await waitForDetailsToClose(details, in: fixture, excluding: originalWindows)
+        fixture.model.finishPanelItemOperation()
+
+        // No yield between the error and retry. SwiftUI can coalesce both
+        // updates, then receive a late presentation request from AppKit.
+        fixture.model.recordPanelItemFailure(id: itemID, message: "Error cleared in the same turn")
+        fixture.model.beginPanelItemOperation(id: itemID, progress: "Retrying again")
+        XCTAssertNil(fixture.model.panelActivationError)
+        XCTAssertNil(fixture.model.trayItemErrors[itemID])
+        fixture.controller.presentation.showsErrorDetails = true
+        try await waitForDetailsToClose(details, in: fixture, excluding: originalWindows)
+        fixture.model.finishPanelItemOperation()
+        try await assertDetailsStayClosed(details, in: fixture, excluding: originalWindows)
+        XCTAssertTrue(panel.isVisible)
+
+        fixture.model.recordPanelItemFailure(id: itemID, message: "A later failure still needs details")
+        let next = try await openErrorDetails(fixture, excluding: originalWindows)
+        XCTAssertTrue(next.isVisible)
+        XCTAssertTrue(fixture.controller.contains(CGPoint(x: -10000, y: -10000)))
+        XCTAssertTrue(panel.isVisible)
+        fixture.controller.presentation.showsErrorDetails = false
+        try await waitForDetailsToClose(next, in: fixture, excluding: originalWindows)
+    }
+
+    @MainActor
+    func testNativePopoverDismissalReleasesInteractionAndCanReopenWithTheSameError() async throws {
+        let fixture = try await makeFixture(itemCount: 1)
+        defer { fixture.dispose() }
+        fixture.controller.show(model: fixture.model, anchor: fixture.anchor)
+        let panel = try presentedPanel()
+        let itemID = try XCTUnwrap(fixture.model.panelItems.first?.id)
+        let originalWindows = Set(NSApplication.shared.windows.filter(\.isVisible).map(\.windowNumber))
+        fixture.model.recordPanelItemFailure(id: itemID, message: "Dismiss without retrying")
+        var shown: NSPopover?
+        let token = NotificationCenter.default.publisher(for: NSPopover.didShowNotification)
+            .sink { shown = $0.object as? NSPopover }
+        defer { token.cancel() }
+        for _ in 0..<2 {
+            shown = nil
+            let details = try await openErrorDetails(fixture, excluding: originalWindows)
+            try await waitForLayout { shown?.contentViewController?.view.window === details }
+            let popover = try XCTUnwrap(shown)
+            XCTAssertTrue(popover.isShown)
+            popover.performClose(nil)
+            try await waitForDetailsToClose(details, in: fixture, excluding: originalWindows)
+            try await assertDetailsStayClosed(details, in: fixture, excluding: originalWindows)
+            XCTAssertNotNil(fixture.model.trayItemErrors[itemID])
+            XCTAssertTrue(panel.isVisible)
+        }
+    }
+
+    @MainActor
+    func testPopoverCallbacksCanOnlyDismissTheirOwnRequest() async throws {
+        let presentation = TrayPanelPresentation()
+        presentation.showsErrorDetails = true
+        let original = presentation.detailsBinding(hasError: true)
+        XCTAssertTrue(original.wrappedValue)
+        XCTAssertFalse(presentation.detailsBinding(hasError: false).wrappedValue)
+        original.wrappedValue = false
+        presentation.showsErrorDetails = false
+        presentation.showsErrorDetails = true
+        let current = presentation.detailsBinding(hasError: true)
+        XCTAssertFalse(original.wrappedValue)
+        original.wrappedValue = false
+        await Task.yield()
+        XCTAssertTrue(current.wrappedValue)
+        current.wrappedValue = false
+        try await waitForLayout { !presentation.showsErrorDetails }
+        original.wrappedValue = true
+        current.wrappedValue = true
+        await Task.yield()
+        XCTAssertFalse(presentation.showsErrorDetails)
     }
 
     @MainActor
@@ -301,6 +393,46 @@ final class HiddenItemsPanelLayoutIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    private func openErrorDetails(_ fixture: Fixture, excluding original: Set<Int>) async throws -> NSWindow {
+        fixture.controller.presentation.showsErrorDetails = true
+        try await waitForLayout {
+            fixture.controller.presentation.showsErrorDetails &&
+                NSApplication.shared.windows.contains { $0.isVisible && !original.contains($0.windowNumber) }
+        }
+        return try XCTUnwrap(NSApplication.shared.windows.first { $0.isVisible && !original.contains($0.windowNumber) })
+    }
+
+    @MainActor
+    private func detailsClosed(_ details: NSWindow, in fixture: Fixture, excluding original: Set<Int>) -> Bool {
+        !details.isVisible && !fixture.controller.presentation.showsErrorDetails &&
+            !fixture.controller.contains(CGPoint(x: -10000, y: -10000)) &&
+            !NSApplication.shared.windows.contains { $0.isVisible && !original.contains($0.windowNumber) }
+    }
+
+    @MainActor
+    private func waitForDetailsToClose(_ details: NSWindow, in fixture: Fixture, excluding original: Set<Int>,
+                                       file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await waitForLayout(file: file, line: line) { self.detailsClosed(details, in: fixture, excluding: original) }
+        XCTAssertFalse(details.isVisible, file: file, line: line)
+        XCTAssertNil(fixture.controller.presentation.detailsRequestID, file: file, line: line)
+        XCTAssertTrue(NSApplication.shared.windows.allSatisfy { !$0.isVisible || original.contains($0.windowNumber) },
+            "Unexpected visible window after dismissal", file: file, line: line)
+    }
+
+    @MainActor
+    private func assertDetailsStayClosed(_ details: NSWindow, in fixture: Fixture, excluding original: Set<Int>) async throws {
+        // A queued binding write can reopen the same popover or create a new
+        // one. Check the live windows again after each main-loop turn.
+        for _ in 0..<5 {
+            try await Task.sleep(for: .milliseconds(20))
+            guard detailsClosed(details, in: fixture, excluding: original) else {
+                XCTFail("Dismissed details reclaimed a window or the tray's interaction hold")
+                return
+            }
+        }
+    }
+
+    @MainActor
     private func assertContentFits(_ panel: NSPanel, frame: NSRect? = nil,
                                   file: StaticString = #filePath, line: UInt = #line) throws {
         let content = try XCTUnwrap(panel.contentView, file: file, line: line)
@@ -319,12 +451,13 @@ final class HiddenItemsPanelLayoutIntegrationTests: XCTestCase {
     }
 
     @MainActor
-    private func waitForLayout(_ condition: @MainActor () -> Bool) async throws {
+    private func waitForLayout(file: StaticString = #filePath, line: UInt = #line,
+                               _ condition: @MainActor () -> Bool) async throws {
         for _ in 0..<50 {
             if condition() { return }
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTFail("The native window did not reflect the SwiftUI layout within one second")
+        XCTFail("The native window did not reflect the SwiftUI layout within one second", file: file, line: line)
     }
 
     @MainActor

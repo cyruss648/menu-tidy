@@ -5,7 +5,27 @@ import SwiftUI
 
 @MainActor
 final class TrayPanelPresentation: ObservableObject {
-    @Published var showsErrorDetails = false
+    @Published private(set) var detailsRequestID: UUID?
+
+    var showsErrorDetails: Bool {
+        get { detailsRequestID != nil }
+        set { detailsRequestID = newValue ? UUID() : nil }
+    }
+
+    func detailsBinding(hasError: Bool) -> Binding<Bool> {
+        let request = detailsRequestID
+        return Binding(get: {
+            hasError && request != nil && self.detailsRequestID == request
+        }, set: { [weak self] visible in
+            // Only the tray button can open details. AppKit may report
+            // dismissal during layout, even after a different request won.
+            guard !visible, let request else { return }
+            Task { @MainActor in
+                guard let self, self.detailsRequestID == request else { return }
+                self.showsErrorDetails = false
+            }
+        })
+    }
 }
 
 /// An independent tray whose contents are available before optional image capture.
@@ -288,6 +308,10 @@ private struct HiddenItemsPanelView: View {
     }
 
     var body: some View {
+        // Dismissal and a second request can coalesce into one render.
+        // A Boolean task ID would miss the second invalid request.
+        let invalidRequest = presentation.showsErrorDetails && displayedError == nil
+            ? presentation.detailsRequestID : nil
         VStack(alignment: .leading, spacing: 8) {
             if model.panelItems.isEmpty {
                 VStack(spacing: 6) {
@@ -323,10 +347,10 @@ private struct HiddenItemsPanelView: View {
             Color.clear.preference(key: TrayPanelHeightKey.self, value: geometry.size.height)
         })
         .onPreferenceChange(TrayPanelHeightKey.self, perform: onHeightChange)
-        .task(id: displayedError != nil) {
-            guard displayedError == nil, presentation.showsErrorDetails else { return }
+        .task(id: invalidRequest) {
+            guard let invalidRequest else { return }
             await Task.yield()
-            guard !Task.isCancelled, displayedError == nil else { return }
+            guard !Task.isCancelled, presentation.detailsRequestID == invalidRequest, displayedError == nil else { return }
             presentation.showsErrorDetails = false
         }
         .tint(MenuTidyPalette.accent(for: colorScheme))
@@ -468,16 +492,7 @@ private struct HiddenItemsPanelView: View {
                     .disabled(error == nil)
                     .opacity(error == nil ? 0 : 1)
                     .accessibilityHidden(error == nil)
-                    .popover(isPresented: Binding(get: { presentation.showsErrorDetails }, set: { visible in
-                        // AppKit can report dismissal during a SwiftUI update.
-                        // Publish it on the next main-actor turn, and avoid
-                        // sending a redundant change after retry already hid it.
-                        Task { @MainActor [presentation] in
-                            if presentation.showsErrorDetails != visible {
-                                presentation.showsErrorDetails = visible
-                            }
-                        }
-                    })) {
+                    .popover(isPresented: presentation.detailsBinding(hasError: error != nil)) {
                         ScrollView {
                             if let error = displayedError {
                                 errorNotice(error).padding(12)
