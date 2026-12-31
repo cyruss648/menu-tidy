@@ -54,6 +54,7 @@ final class MenuTidyTestEnvironment {
     /// Root processes queried this round; host results may belong to other owners.
     var enumerationOwners: [MenuBarOwner]?
     var ownerReadFailures: [MenuBarOwnerReadFailure] = []
+    var noValuePIDs: Set<pid_t> = []
     var clientRecoveryBootIdentifier = "test-boot"
     var ownerTrustAllowsProbe: (MenuBarClientRecoveryPolicy.Owner) async -> Bool = { _ in true }
     var probeFreshMenuBarClient: ((MenuBarClientRecoveryPolicy.Owner) async -> Bool)?
@@ -96,6 +97,11 @@ final class MenuTidyTestEnvironment {
     var beforeRehide: (() throws -> Void)?
     var beforeRestore: (() throws -> Void)?
 
+    func preserveDisplayAssessment() {
+        guard nativeAssessmentAuthoritative else { return }
+        assessmentManagedBundles = managedBundles
+    }
+
     func releaseDisplayAssessment() {
         guard nativeAssessmentAuthoritative else { return }
         displayAssessmentReleases += 1
@@ -106,12 +112,13 @@ final class MenuTidyTestEnvironment {
         for bundle in allowed.keys { allowed[bundle] = true }
     }
 
-    func refreshDisplayAssessment() {
+    func refreshDisplayAssessment(keepingVisible: Set<String> = []) {
         guard nativeAssessmentAuthoritative else { return }
         displayAssessmentRefreshes += 1
         displayAssessmentReleased = false
-        managedBundles.formUnion(assessmentManagedBundles)
-        for bundle in assessmentManagedBundles { allowed[bundle] = false }
+        let hidden = assessmentManagedBundles.subtracting(keepingVisible)
+        managedBundles.formUnion(hidden)
+        for bundle in hidden { allowed[bundle] = false }
     }
 
     func isCurrent(_ identity: ObservedItemGroupHistory.Identity) -> Bool {

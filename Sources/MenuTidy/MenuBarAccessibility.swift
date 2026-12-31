@@ -30,6 +30,7 @@ struct MenuBarItemSnapshot: Identifiable, Sendable {
     let persistentIdentity: Bool
     let ownIdentifier: String?
     var presentationIdentity: MenuBarItemPresentationIdentity? = nil
+    var startupObservation = false
 }
 
 /// A live AX identity's candidate existing preference key, not a new item ID.
@@ -345,9 +346,13 @@ actor MenuBarAccessibility {
         let deadline = ProcessInfo.processInfo.systemUptime + 0.5
     }
     private var entries: [String: Entry] = [:]
+    private var earlyInventory: (id: UUID, started: TimeInterval, batch: MenuBarStartupSources)?
+    private var startupInventory = MenuBarStartupInventory()
+    private var startupSelection: (token: UUID, item: MenuBarStartupInventory.Item, verifiedID: String?)?
     private var scanReadBudget: AccessibilityScanBudget?
     private var scanDisabledOwnerPIDs: Set<pid_t> = []
     private var lastOwnerReadFailures: [MenuBarOwnerReadFailure] = []
+    private var lastConcealedRootPIDs: Set<pid_t> = []
     private var scanHiddenApplicationBundles: Set<String> = []
     private var scanApplicationMenuBarRoots: [pid_t: AXUIElement] = [:]
     private var scanRemoteWindowRoots: [pid_t: [AXUIElement]] = [:]
@@ -398,9 +403,154 @@ actor MenuBarAccessibility {
         return (show, hide)
     }()
 
+    // The handle crosses actors. All AX objects, including the temporary
+    // observations, stay isolated here. Dropping an unused handle cancels
+    // the bounded read and discards its result even if refresh never ran.
+    final class StartupRead: Sendable {
+        let id: UUID
+        let session: Int
+        let layout: Int
+        let work: Task<Void, Never>
+        private let access: MenuBarAccessibility
+
+        init(access: MenuBarAccessibility, owners: [MenuBarOwner], hidden: Set<String>, session: Int, layout: Int) {
+            let id = UUID()
+            let start = ProcessInfo.processInfo.systemUptime
+            self.id = id
+            self.session = session
+            self.layout = layout
+            self.access = access
+            self.work = Task(priority: .userInitiated) {
+                await access.readStartupInventory(id: id, started: start, owners: owners, hidden: hidden)
+            }
+        }
+
+        deinit {
+            work.cancel()
+            Task { [access, id] in await access.discardStartupInventory(id: id) }
+        }
+    }
+
+    private func readStartupInventory(id: UUID, started: TimeInterval, owners: [MenuBarOwner], hidden: Set<String>) async {
+        let budget: TimeInterval = 0.16
+        let deadline = started + budget
+        let targets = MenuBarStartupSources.targets(owners: owners, hiddenBundles: hidden)
+        guard !Task.isCancelled, let first = targets.first else { return }
+        // Test one connection first. During a broad denial the speculative
+        // path stops here. On a settled desktop overlap at most four initial
+        // round trips, all within the same wall-clock budget.
+        let initial = MenuBarStartupSources.capture(owners: [first], hiddenBundles: hidden, deadline: deadline)
+        guard !Task.isCancelled else { return }
+        earlyInventory = (id, started, initial)
+        if initial.deniedCount == 0, initial.attemptedCount == 1, targets.count > 1 {
+            let width = min(4, targets.count - 1)
+            await withTaskGroup(of: Bool.self) { group in
+                for firstIndex in 1...width {
+                    let partition = stride(from: firstIndex, to: targets.count, by: width).map { targets[$0] }
+                    group.addTask { [self] in
+                        let part = MenuBarStartupSources.capture(owners: partition, hiddenBundles: hidden, deadline: deadline)
+                        let denied = part.deniedCount > 0
+                        await self.appendStartupSources(part, id: id)
+                        return denied
+                    }
+                }
+                for await denied in group where denied { group.cancelAll() }
+            }
+        }
+        guard !Task.isCancelled, let current = earlyInventory, current.id == id else {
+            discardStartupInventory(id: id)
+            return
+        }
+        let batch = current.batch
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        Self.logger.notice("startupInventory targets=\(targets.count) attempted=\(batch.attemptedCount) captured=\(batch.sources.count) denied=\(batch.deniedCount) expired=\(elapsed >= budget) elapsed=\(elapsed, privacy: .public)")
+    }
+
+    func startupReleaseReadiness(owners: [MenuBarOwner], released: Set<String>,
+                                 committedAt: TimeInterval) -> StartupReleaseReadiness? {
+        guard !Task.isCancelled, !released.isEmpty,
+              !lastOwnerReadFailures.contains(where: { released.contains($0.owner.bundleIdentifier ?? "") }) else { return nil }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.075
+        let batch = MenuBarStartupSources.capture(owners: owners, hiddenBundles: released, deadline: deadline)
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !Task.isCancelled, now < deadline, batch.deniedCount == 0, batch.sources.count == released.count else { return nil }
+        return StartupReleaseReadiness(committedAt: committedAt, observedAt: now, sources: batch.sources.map(\.owner))
+    }
+
+    private func appendStartupSources(_ part: sending MenuBarStartupSources, id: UUID) {
+        guard let current = earlyInventory, current.id == id else { return }
+        let batch = current.batch
+        // Another partition may have stopped the group after this worker
+        // sent an IPC. Keep the counts, never publish cancelled observations.
+        let sources = Task.isCancelled ? batch.sources : batch.sources + part.sources
+        earlyInventory = (id, current.started, MenuBarStartupSources(sources: sources,
+            attemptedCount: batch.attemptedCount + part.attemptedCount, deniedCount: batch.deniedCount + part.deniedCount))
+    }
+
+    private func discardStartupInventory(id: UUID) {
+        if earlyInventory?.id == id { earlyInventory = nil }
+    }
+
+    func selectStartupItem(id: String) -> UUID? {
+        startupSelection = nil
+        guard !startupInventory.isEmpty else { return nil }
+        let item: MenuBarStartupInventory.Item
+        if let pending = startupInventory.items.values.first(where: { $0.snapshot.id == id }) {
+            item = pending
+        } else if let entry = entries[id], startupInventory.requiresFreshAction(entry.owner) {
+            item = .init(source: .init(owner: entry.owner, element: entry.element,
+                identifier: entry.accessibilityIdentifier), snapshot: entry.snapshot)
+        } else { return nil }
+        let token = UUID()
+        startupSelection = (token, item, nil)
+        return token
+    }
+
+    func consumeStartupSelection(token: UUID) throws -> String {
+        guard let selection = startupSelection, selection.token == token else { throw MenuBarAccessError.disappeared }
+        startupSelection = nil
+        guard let id = selection.verifiedID, let entry = entries[id],
+              selection.item.matches(owner: entry.owner, element: entry.element),
+              liveOwnerMatches(entry) else { throw MenuBarAccessError.disappeared }
+        return id
+    }
+
+    func discardStartupSelection(token: UUID) {
+        if startupSelection?.token == token { startupSelection = nil }
+    }
+
+    // The assertion may be visible before its AX root has been rebuilt.
+    // Wait only on an explicit tap, never spin or retry a rejected read.
+    func waitForStartupRoot(token: UUID) async throws {
+        guard let selection = startupSelection, selection.token == token else { throw MenuBarAccessError.disappeared }
+        guard selection.item.snapshot.startupObservation else { return }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.32
+        for delay in [60, 100, 0] {
+            try Task.checkCancellation()
+            guard let selection = startupSelection, selection.token == token, AXIsProcessTrusted()
+            else { throw MenuBarAccessError.disappeared }
+            let owner = selection.item.source.owner
+            let app = AXUIElementCreateApplication(owner.pid)
+            guard liveOwnerMatches(element: app, owner: owner) else { throw MenuBarAccessError.disappeared }
+            let timeout = Float(min(0.04, deadline - ProcessInfo.processInfo.systemUptime)).nextDown
+            guard timeout > 0, AXUIElementSetMessagingTimeout(app, timeout) == .success else {
+                throw MenuBarAccessError.disappeared
+            }
+            let (status, value) = copyAttribute(app, kAXExtrasMenuBarAttribute)
+            try Task.checkCancellation()
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw MenuBarAccessError.disappeared }
+            if status == .success, element(value) != nil { return }
+            guard status == .noValue, delay > 0 else { throw MenuBarAccessError.disappeared }
+            try await Task.sleep(for: .milliseconds(delay))
+        }
+    }
+
     func cancel() {
         cancellationRequested = true
+        earlyInventory = nil
+        startupSelection = nil
         if !AXIsProcessTrusted() {
+            startupInventory = MenuBarStartupInventory()
             systemModuleContinuity.removeAll()
             nativeSystemVisibilityIdentities.removeAll()
         }
@@ -410,9 +560,19 @@ actor MenuBarAccessibility {
               positions: [String: Double] = [:],
               retainHiddenIDs: Set<String> = [],
               hiddenApplicationBundles: Set<String> = [],
-              enumerationOwners: [MenuBarOwner]? = nil) throws -> [MenuBarItemSnapshot] {
+              temporarilyRevealed: Set<String> = [],
+              enumerationOwners: [MenuBarOwner]? = nil,
+              startupRead: StartupRead? = nil, confirmedStartupHidden: Set<String> = [],
+              startupAction: UUID? = nil, publishesInventory: Bool = true) throws -> [MenuBarItemSnapshot] {
+        let early = startupRead != nil && startupRead?.id == earlyInventory?.id ? earlyInventory : nil
+        startupSelection?.verifiedID = nil
+        if let startupRead { discardStartupInventory(id: startupRead.id) }
+        var noValuePIDs = Set<pid_t>()
         let generalTrustAtScanStart = AXIsProcessTrusted()
         guard generalTrustAtScanStart else {
+            earlyInventory = nil
+            startupSelection = nil
+            startupInventory = MenuBarStartupInventory()
             systemModuleContinuity.removeAll()
             nativeSystemVisibilityIdentities.removeAll()
             throw MenuBarAccessError.permission
@@ -475,6 +635,8 @@ actor MenuBarAccessibility {
             if extrasResult == .apiDisabled {
                 deniedExtrasReads += 1
                 scanDisabledOwnerPIDs.insert(owner.pid)
+            } else if extrasResult == .noValue, early != nil || startupInventory.requiresFreshAction(owner) {
+                noValuePIDs.insert(owner.pid)
             }
             if owner.pid == ProcessInfo.processInfo.processIdentifier {
                 let elementPresent = element(extrasValue) != nil
@@ -613,7 +775,14 @@ actor MenuBarAccessibility {
             }
             let inputPersistent = verifiedInputMenuPersistentID(owner: candidate.owner, element: candidate.element)
             let persistent = systemPersistent ?? inputPersistent ?? accessibilityPersistent ?? positionPersistent
-            let reusableSessionID = existing?.snapshot.id.hasPrefix("session:") == true ? existing?.snapshot.id : nil
+            var reusableSessionID = existing?.snapshot.id.hasPrefix("session:") == true ? existing?.snapshot.id : nil
+            if existing == nil, persistent == nil,
+               let item = startupInventory.items[candidate.owner.pid], !item.snapshot.persistentIdentity,
+               candidate.source == .applicationExtras, candidate.enumerationRootPID == candidate.owner.pid,
+               candidate.role == kAXMenuBarItemRole, candidate.ancestors.count == 1,
+               item.matches(owner: candidate.owner, element: candidate.element) {
+                reusableSessionID = item.snapshot.id
+            }
             let id = persistent ?? reusableSessionID ?? "session:\(candidate.owner.pid):\(UUID().uuidString)"
             if let identity = nativeSystemVisibilityIdentities[id], let previous = entries[id],
                !CFEqual(previous.element, candidate.element),
@@ -683,10 +852,15 @@ actor MenuBarAccessibility {
             }
         }
         // Retain off-screen items for recovery and rules; never reuse a stale PID.
+        let replacesStartup = startupInventory.isEmpty ? Set<String>() : Set(unique.compactMap(\.owner.bundleIdentifier))
         for (id, old) in entries {
             guard updated[id] == nil,
                   ownersByPID[old.owner.pid]?.launchTime == old.owner.launchTime,
                   ownersByPID[old.owner.pid]?.bundleIdentifier == old.owner.bundleIdentifier else { continue }
+            if startupInventory.requiresFreshAction(old.owner),
+               scanDisabledOwnerPIDs.contains(old.owner.pid) || replacesStartup.contains(old.owner.bundleIdentifier ?? "") {
+                continue
+            }
             // Keep non-Sendable AX entries within this actor, including on Swift 6.2.
             if belongsToScannedNonStatusSubtree(old) { continue }
             var alreadyEnumerated = false
@@ -769,6 +943,33 @@ actor MenuBarAccessibility {
         }
         try Task.checkCancellation()
         guard scanCanContinue else { throw scanTimeout() }
+        if let startupAction, let selection = startupSelection, selection.token == startupAction,
+           let bundle = selection.item.source.owner.bundleIdentifier {
+            // Publish a changed source for the next user selection even
+            // when this tap cannot be transferred. With no new source at
+            // all, keep the old row for a later retry after re-concealment.
+            let fresh = unique.filter { $0.owner.bundleIdentifier == bundle }
+            let pid = selection.item.source.owner.pid
+            guard !fresh.isEmpty || scanDisabledOwnerPIDs.contains(pid) else { throw MenuBarAccessError.disappeared }
+            let exact = fresh.filter { candidate in
+                if selection.item.snapshot.startupObservation {
+                    guard candidate.source == .applicationExtras, candidate.enumerationRootPID == pid,
+                          candidate.role == kAXMenuBarItemRole, candidate.ancestors.count == 1 else { return false }
+                }
+                return selection.item.matches(owner: candidate.owner, element: candidate.element)
+            }
+            if let candidate = exact.first, owners.lazy.filter({ $0.pid == pid }).count == 1,
+               let entry = updated.values.first(where: { CFEqual($0.element, candidate.element) }),
+               liveOwnerMatches(entry) {
+                let current = MenuBarStartupInventory.Item(source: .init(owner: entry.owner,
+                    element: entry.element, identifier: entry.accessibilityIdentifier), snapshot: entry.snapshot)
+                if selection.item.authorizes(current, matches: exact.count, sourceCount: fresh.count,
+                    ownerCount: owners.lazy.filter({ $0.bundleIdentifier == bundle }).count,
+                    denied: scanDisabledOwnerPIDs.contains(pid)) {
+                    startupSelection?.verifiedID = entry.snapshot.id
+                }
+            }
+        }
         entries = updated
         for (id, identity) in nativeSystemVisibilityIdentities {
             guard let entry = updated[id], sameNativeSystemOwner(identity.owner, entry.owner),
@@ -778,13 +979,17 @@ actor MenuBarAccessibility {
             }
         }
         published = true
-        lastOwnerReadFailures = scanDisabledOwnerPIDs.compactMap { pid in
+        let failures = scanDisabledOwnerPIDs.compactMap { pid in
             ownersByPID[pid].map { MenuBarOwnerReadFailure(owner: $0, error: AXError.apiDisabled.rawValue) }
         }
-        if !lastOwnerReadFailures.isEmpty {
-            Self.logger.notice("scanReadDenials scannedOwners=\(scannedOwners) deniedExtrasReads=\(deniedExtrasReads) deniedOwners=\(self.lastOwnerReadFailures.count)")
+        if publishesInventory {
+            lastOwnerReadFailures = failures
+            lastConcealedRootPIDs = noValuePIDs
         }
-        for failure in lastOwnerReadFailures {
+        if !failures.isEmpty {
+            Self.logger.notice("scanReadDenials scannedOwners=\(scannedOwners) deniedExtrasReads=\(deniedExtrasReads) deniedOwners=\(failures.count)")
+        }
+        for failure in failures {
             Self.logger.notice("scanOwnerReadFailure ownerPID=\(failure.owner.pid) axError=\(failure.error) generalTrustAtScanStart=\(generalTrustAtScanStart)")
         }
         var observed: [MenuBarItemSnapshot] = []
@@ -803,10 +1008,30 @@ actor MenuBarAccessibility {
                 !hiddenApplicationBundles.contains(snapshot.bundleIdentifier ?? "")
         }
         for snapshot in observed { result[snapshot.id] = snapshot }
+        if publishesInventory, early != nil || !startupInventory.isEmpty {
+            let observedBundles = Set(result.values.compactMap(\.bundleIdentifier))
+            startupInventory.prune(owners: owners, denied: scanDisabledOwnerPIDs,
+                freshBundles: observedBundles, hidden: hiddenApplicationBundles, temporarilyRevealed: temporarilyRevealed)
+            if let early, AXIsProcessTrusted() {
+                let fresh = observedBundles.union(identityCandidates.compactMap(\.owner.bundleIdentifier))
+                let eligible = StartupSourceContinuity.eligiblePIDs(captured: early.batch.sources.map(\.owner),
+                    current: owners, confirmedHidden: confirmedStartupHidden.intersection(hiddenApplicationBundles),
+                    noValuePIDs: noValuePIDs, deniedPIDs: scanDisabledOwnerPIDs, freshBundles: fresh,
+                    elapsed: ProcessInfo.processInfo.systemUptime - early.started, cancelled: Task.isCancelled)
+                var live = Set<pid_t>()
+                for source in early.batch.sources where eligible.contains(source.owner.pid) {
+                    if liveOwnerMatches(element: source.element, owner: source.owner) { live.insert(source.owner.pid) }
+                }
+                let added = startupInventory.merge(early.batch, eligible: live, into: &result)
+                Self.logger.notice("startupInventory confirmedHidden=\(confirmedStartupHidden.count) eligible=\(eligible.count) retained=\(added) reliableGeometry=false")
+            }
+        }
         return result.values.sorted { $0.frame.minX < $1.frame.minX }
     }
 
-    func ownerReadFailures() -> [MenuBarOwnerReadFailure] { lastOwnerReadFailures }
+    func scanState() -> (failures: [MenuBarOwnerReadFailure], startupIDs: Set<String>, noValuePIDs: Set<pid_t>) {
+        (lastOwnerReadFailures, startupInventory.retainedIDs, lastConcealedRootPIDs)
+    }
 
     func ownerTrustAllowsProbe(_ owner: MenuBarClientRecoveryPolicy.Owner) -> Bool {
         guard !Task.isCancelled, owner.isValid else { return false }
@@ -1407,8 +1632,19 @@ actor MenuBarAccessibility {
     /// A reopen request can bring forward an existing window. Verify an actual
     /// visible in-scope window; activation or a successful launch callback alone
     /// is not proof. This path never dispatches an AX action to the tray item.
-    func applicationWindowIsPresented(id: String) throws -> Bool {
+    func applicationWindowIsPresented(id: String, startupOwner: MenuBarOwner? = nil) throws -> Bool {
         try Task.checkCancellation()
+        if let startupOwner {
+            // Opening the app is independent of an AX menu action. Inspect
+            // the application's own window roots, never the saved AX node.
+            let owner = PresentationOwner(identity: startupOwner, requiredBundlePath: nil)
+            guard AXIsProcessTrusted(), livePresentationOwnerMatches(owner) else { throw MenuBarAccessError.disappeared }
+            let probe = probePresentations(for: nil, owner: owner)
+            guard livePresentationOwnerMatches(owner) else { throw MenuBarAccessError.disappeared }
+            return probe.nodes.contains {
+                $0.kind == .window && $0.visible && $0.owner.identity.pid == startupOwner.pid
+            }
+        }
         guard AXIsProcessTrusted(), let entry = entries[id], liveOwnerMatches(entry) else {
             throw MenuBarAccessError.disappeared
         }
@@ -1697,13 +1933,13 @@ actor MenuBarAccessibility {
         return (nodes, complete, authoritativeRoots)
     }
 
-    private func probePresentations(for entry: Entry, owner: PresentationOwner) -> (nodes: [PresentationNode], complete: Bool, authoritativeRoots: Bool) {
+    private func probePresentations(for entry: Entry?, owner: PresentationOwner) -> (nodes: [PresentationNode], complete: Bool, authoritativeRoots: Bool) {
         var budget = PresentationReadBudget()
         let application = AXUIElementCreateApplication(owner.identity.pid)
         AXUIElementSetMessagingTimeout(application, 0.08)
         let windowInfo = onscreenWindowInfo()
         var roots: [(AXUIElement, Int)] = []
-        if owner.identity.pid == entry.owner.pid {
+        if let entry, owner.identity.pid == entry.owner.pid {
             for name in [kAXChildrenAttribute, kAXVisibleChildrenAttribute] {
                 roots += elements(presentationAttribute(entry.element, name, budget: &budget)).map { ($0, 0) }
             }

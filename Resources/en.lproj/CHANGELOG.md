@@ -4,6 +4,14 @@ English summaries of the bundled release history. Full implementation details an
 
 ## [Unreleased]
 
+## [0.7.42] - 2026-12-31
+
+- When you reopen Menu Tidy on a settled desktop, it checks saved apps as hiding starts. If macOS stops reporting an icon after hiding it, a verified source in the same running app can keep its place in the tray without being shown again.
+- After a display change or unlock, Menu Tidy checks current icons and hiding settings. If they still match, it keeps the icons hidden while refreshing the layout and tray. When all missing icons are ready, recovery can finish waiting sooner.
+- Opening a menu from the tray now checks the current icon again. An old observation cannot authorize a click after the app restarts, its icon changes, or access is denied. Opening an app verifies its window separately.
+
+The login safeguards for Accessibility reads remain in place. Some icons may appear briefly before Menu Tidy takes over, after a normal quit, or while macOS makes missing icons available again. Your categories, rules and drafts are preserved. No additional permissions are required. This release uses the project's self-signed certificate and has not been notarized by Apple.
+
 ## [0.7.41] - 2026-12-31
 
 - Reduced bursts of Accessibility read errors at login. On macOS 27.3 and later, when the desktop and menu bar have just started together, Menu Tidy applies saved hiding choices first and combines background reads for up to eight seconds. Opening the tray or refreshing the list starts a read immediately.

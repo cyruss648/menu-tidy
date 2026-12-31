@@ -47,6 +47,52 @@ final class StartupInputMenuIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testCompletedStartupPreservesInputAndCompanionAcrossLayoutAndUnlockUntilQuit() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.dispose() }
+        let (model, system, menu) = (fixture.model, fixture.system, fixture.menu)
+        model.noteRunningApplications(system.identities.values.map {
+            MenuBarOwner(pid: $0.pid, bundleIdentifier: $0.bundleIdentifier, name: "Fixture", launchTime: $0.launchTime)
+        })
+        await fixture.refresh()
+        try await fixture.runStartupRecovery()
+        XCTAssertEqual(menu.hides, 1)
+        XCTAssertEqual(menu.restores, 0)
+        let previousRestores = system.restoredBundles
+        system.beforeScan = {
+            XCTAssertFalse(menu.allowed)
+            XCTAssertTrue(menu.managed)
+            XCTAssertEqual(system.allowed[self.appBundle], false)
+        }
+        defer { system.beforeScan = nil }
+        system.uptime = 120
+        model.screenLayoutDidChange()
+        for time in [122.0, 126, 130, 138, 154] {
+            system.uptime = time
+            try XCTUnwrap(system.maintenanceTimer).fire()
+            await model.waitForTestingOperations()
+        }
+        XCTAssertEqual(system.displayAssessmentReleases, 0)
+        XCTAssertEqual(system.displayAssessmentRefreshes, 5)
+        XCTAssertNil(system.maintenanceTimer)
+        model.setDesktopSessionAvailableForTesting(false)
+        model.setDesktopSessionAvailableForTesting(true)
+        system.uptime = 157
+        try XCTUnwrap(system.maintenanceTimer).fire()
+        await model.waitForTestingOperations()
+        XCTAssertNil(system.maintenanceTimer)
+        XCTAssertEqual(menu.hides, 1)
+        XCTAssertEqual(menu.restores, 0)
+        XCTAssertEqual(system.restoredBundles, previousRestores)
+        XCTAssertFalse(try XCTUnwrap(model.items.first { $0.id == inputID }).isPending)
+        system.beforeScan = nil
+        let accepted = await model.prepareForTermination()
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(menu.restores, 1)
+        XCTAssertTrue(menu.allowed)
+    }
+
+    @MainActor
     func testDisplayChangeDuringInputHideRequiresTwoNewReadsWithoutTogglingAgain() async throws {
         let f = try makeFixture()
         defer { f.system.beforeVisibilityReadForItem = nil; f.dispose() }
