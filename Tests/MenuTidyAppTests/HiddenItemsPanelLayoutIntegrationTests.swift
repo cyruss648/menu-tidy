@@ -85,6 +85,23 @@ final class HiddenItemsPanelLayoutIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testOpeningAnEmptyTrayDuringFirstReadDoesNotJumpWhenItFinishes() async throws {
+        let fixture = try await makeFixture(itemCount: 0)
+        defer { fixture.dispose() }
+        fixture.model.refreshMenuItems()
+        XCTAssertTrue(fixture.model.isRefreshing)
+        fixture.controller.show(model: fixture.model, anchor: fixture.anchor)
+        let panel = try presentedPanel()
+        let loadingFrame = panel.frame
+        try assertContentFits(panel)
+        await fixture.model.waitForTestingOperations()
+        try await allowLayoutToSettle()
+        XCTAssertFalse(fixture.model.isRefreshing)
+        XCTAssertEqual(panel.frame, loadingFrame)
+        try assertContentFits(panel)
+    }
+
+    @MainActor
     func testEmptyTrayFitsItsMessageAndFooterOnFirstPresentation() async throws {
         let fixture = try await makeFixture(itemCount: 0)
         defer { fixture.dispose() }

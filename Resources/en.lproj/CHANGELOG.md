@@ -4,6 +4,14 @@ English summaries of the bundled release history. Full implementation details an
 
 ## [Unreleased]
 
+## [0.7.41] - 2026-12-31
+
+- Reduced bursts of Accessibility read errors at login. On macOS 27.3 and later, when the desktop and menu bar have just started together, Menu Tidy applies saved hiding choices first and combines background reads for up to eight seconds. Opening the tray or refreshing the list starts a read immediately.
+- Reduced icon flashes during startup recovery. Recognized apps with confirmed hiding stay hidden while Menu Tidy looks for missing icons. The input menu can return to the tray as soon as its system host is verified. Quitting normally still restores it.
+- When several saved apps deny access at the same time, startup retries defer unrelated background reads. Before relaunching, Menu Tidy checks access to the affected app and repeats the read in the original process after an independent check. If the read succeeds, it refreshes in place. You can still retry inconclusive checks manually.
+
+Upgrading preserves categories and drafts and requires no new permissions. Icons may still appear briefly before Menu Tidy starts. This version uses the project's self-signed certificate and is not notarized by Apple.
+
 ## [0.7.40] - 2026-12-31
 
 - Fixed a hang during automatic reconnection after login that could leave icons stuck on “Checking…” and prevent a refresh from stopping. Menu Tidy now finishes restoring icon visibility before scheduling a relaunch.

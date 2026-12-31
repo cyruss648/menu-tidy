@@ -40,6 +40,27 @@ final class NativeSystemMenuBarVisibilityStore {
     func accessAvailable(key: String) -> Bool { !needsWriteAccess.contains(key) && (try? readValue(key: key)) != nil }
     func isTemporarilyRevealed(key: String) -> Bool { entries[key]?.isTemporarilyRevealed == true }
 
+    /// The caller separately verifies the live owner and the current saved choice.
+    /// Never reconcile interrupted writes or request new access during this check.
+    func canPreserveHiddenInputMenu() -> Bool {
+        guard pendingRecoveryIssue == nil, !initialJournalWasUnreadable, knownUnwritten.isEmpty,
+              needsWriteAccess.isEmpty, entries["TextInputMenu"] != nil,
+              let data = try? journal.unchangedContents() else { return false }
+        return Self.canPreserveHiddenInputMenu(entries: entries, hostIdentifier: hostIdentifier,
+            persisted: data, currentValue: try? readValue(key: "TextInputMenu"))
+    }
+
+    nonisolated static func canPreserveHiddenInputMenu(
+        entries: [String: NativeSystemMenuBarVisibilityLedger.Entry], hostIdentifier: String?,
+        persisted: Data, currentValue: Int64?
+    ) -> Bool {
+        guard let hostIdentifier, entries.count == 1, let entry = entries["TextInputMenu"],
+              entry.key == "TextInputMenu", entry.hostIdentifier.uppercased() == hostIdentifier,
+              entry.mode == .hidden, entry.pending == nil, entry.originalValue == Ledger.shownMask,
+              currentValue == Ledger.hiddenMask else { return false }
+        return (try? Ledger.decode(persisted)) == [entry]
+    }
+
     /// Ordinary preferences may already be accessible. Ask for one precise file
     /// only when the actual CFPreferences read fails; selection is not required.
     func requestAccess(key: String) async throws -> Bool {
@@ -373,6 +394,12 @@ private final class NativeSystemVisibilityJournalFile {
         let data = try read()
         contents = data
         return data
+    }
+
+    /// Keep the original comparison baseline for save() even if the file changed.
+    func unchangedContents() throws -> Data {
+        guard let contents, try read() == contents else { throw ioFailure() }
+        return contents
     }
 
     func save(_ data: Data?) throws {

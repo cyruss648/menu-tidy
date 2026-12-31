@@ -2,6 +2,22 @@ import XCTest
 @testable import MenuTidyCore
 
 final class MenuBarLaunchDiscoveryScheduleTests: XCTestCase {
+    func testOnlyBoundedLaunchesCanBridgeMissingWorkspaceMembership() {
+        var schedule = MenuBarLaunchDiscoverySchedule<String>()
+        schedule.register("early", at: 100)
+        schedule.registerPersistent("early", at: 100)
+        schedule.registerBackground("helper", at: 100)
+        schedule.registerPersistent("old", at: 100)
+        XCTAssertEqual(schedule.pendingLaunches, ["early", "helper"])
+        schedule.reconcile(current: ["early", "old"], observed: [])
+        XCTAssertEqual(schedule.pendingLaunches, ["early"])
+        XCTAssertTrue(schedule.consumeDue(at: 115))
+        XCTAssertTrue(schedule.pendingLaunches.isEmpty)
+        XCTAssertEqual(schedule.targets, ["early", "old"])
+        schedule.reconcile(current: [], observed: [])
+        XCTAssertNil(schedule.nextAttemptAt)
+    }
+
     func testBackgroundLaunchRetiresWithoutReadingWhenItExitsEarly() {
         var schedule = MenuBarLaunchDiscoverySchedule<String>()
         schedule.registerBackground("helper", at: 100)

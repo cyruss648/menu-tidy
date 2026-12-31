@@ -6,6 +6,32 @@ import MenuTidyCore
 /// Classification, queues, persistence and row rebuilding stay in the model.
 @MainActor
 final class MenuTidyTestEnvironment {
+    final class InputMenu {
+        var allowed = true
+        var managed = false
+        var sourceVerified = true
+        var receiptMatches = true
+        var hides = 0
+        var restores = 0
+
+        func hide() -> Bool {
+            guard allowed, !managed else { return managed }
+            allowed = false
+            managed = true
+            hides += 1
+            return true
+        }
+
+        func restore() {
+            guard managed else { return }
+            allowed = true
+            managed = false
+            restores += 1
+        }
+    }
+
+    var inputMenu: InputMenu?
+    var hasManagedTargets: Bool { !managedBundles.isEmpty || inputMenu?.managed == true }
     var snapshots: [MenuBarItemSnapshot] = []
     var identities: [String: ObservedItemGroupHistory.Identity] = [:]
     var allowed: [String: Bool] = [:]
@@ -29,7 +55,9 @@ final class MenuTidyTestEnvironment {
     var enumerationOwners: [MenuBarOwner]?
     var ownerReadFailures: [MenuBarOwnerReadFailure] = []
     var clientRecoveryBootIdentifier = "test-boot"
+    var ownerTrustAllowsProbe: (MenuBarClientRecoveryPolicy.Owner) async -> Bool = { _ in true }
     var probeFreshMenuBarClient: ((MenuBarClientRecoveryPolicy.Owner) async -> Bool)?
+    var recheckDeniedOwner: (MenuBarClientRecoveryPolicy.Owner) async -> MenuBarDeniedOwnerCheck = { _ in .stillDenied }
     var beforeVisibilityReadForItem: ((String) async throws -> Void)?
     var beforeVisibilityRead: (() async throws -> Void)?
     var uptime: TimeInterval = 0
@@ -41,6 +69,7 @@ final class MenuTidyTestEnvironment {
     /// Opt in only for startup-rebind integration tests. Production always
     /// enables this path; existing fixtures keep their original clock behavior.
     var nativeStartupRecoveryEnabled = false
+    var loginDiscoveryDelay: TimeInterval?
     /// Models macOS 27's application-wide assessment result when MenuBarAgent
     /// has replaced the source AX node during a visibility transition.
     var nativeAssessmentAuthoritative = false
@@ -97,6 +126,7 @@ final class MenuTidyTestEnvironment {
     }
 
     func visibility(id: String) -> Bool? {
+        if id == MenuItemIdentity.systemInputMenuID, let inputMenu { return inputMenu.allowed }
         guard let item = snapshots.first(where: { $0.id == id }), let bundle = item.bundleIdentifier else { return nil }
         return observedVisibility[bundle] ?? allowed[bundle] ?? true
     }

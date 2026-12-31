@@ -80,6 +80,10 @@ final class MenuTidyModel: ObservableObject {
         scanPending && attempt > 0 && attempt <= retryCount
     }
 
+    static func startupSettleRemaining(committedAt: TimeInterval, now: TimeInterval) -> TimeInterval {
+        max(0, nativeStartupReleaseSettleDelay - max(0, now - committedAt))
+    }
+
     @Published private(set) var isCollapsed = false { didSet { if oldValue != isCollapsed { cancelPassiveIconCapture(); requestPassiveCaptureAfterEvent() }; rescheduleMaintenanceTimer() } }
     @Published private(set) var isArranging = false { didSet { if isArranging { cancelPassiveIconCapture() }; rescheduleMaintenanceTimer() } }
     @Published var autoCollapseEnabled: Bool { didSet { defaults.set(autoCollapseEnabled, forKey: "autoCollapse"); resetIdleTime(); rescheduleMaintenanceTimer() } }
@@ -265,11 +269,13 @@ final class MenuTidyModel: ObservableObject {
     private var startupPendingApplicationNeedsRefresh = true
     private var startupPendingApplicationFinished = false
     private var nativeStartupRecoveryDue: TimeInterval?
+    private var loginDiscoveryDue: TimeInterval?
     private var nativeStartupRecoveryAttempt = 0
     private var nativeStartupRecoveryScheduled = false
     private var nativeStartupRecoveryScanPending = false
     private var nativeStartupRecoveryRebindSucceeded = true
     private var nativeStartupRecoveryAssessmentReleased = false
+    private var startupInputMenuAttempted = false
     /// Keep a relaunching saved application visible while its status item is
     /// being rediscovered. Reapplying the native assessment first can hide it
     /// before MenuBarAgent reports its new process identity.
@@ -951,6 +957,8 @@ final class MenuTidyModel: ObservableObject {
             started = true
             rebuildRows()
             scheduleNativeStartupRecoveryIfNeeded()
+            if needsLaunchRestoreWithoutAccessibility { recoverNativeVisibilityAndRefresh(afterLaunch: true) }
+            if let delay = testingEnvironment.loginDiscoveryDelay { deferLoginDiscovery(by: delay) }
             scheduleStartupPendingApplication()
             schedulePeriodicPendingApplication()
             return
@@ -973,7 +981,8 @@ final class MenuTidyModel: ObservableObject {
     func start() {
         guard !started, !isUIPreview, testingEnvironment == nil else { return }
         started = true
-        noteRunningApplications(currentRunningApplicationOwners())
+        let initialOwners = currentRunningApplicationOwners()
+        noteRunningApplications(initialOwners)
         desktopSessionMonitor.onChange = { [weak self] available in self?.desktopSessionAvailabilityChanged(available) }
         desktopSessionMonitor.start()
         controlRouter.start(model: self)
@@ -983,6 +992,11 @@ final class MenuTidyModel: ObservableObject {
         refreshLoginStatus()
         refreshEnvironment()
         scheduleNativeStartupRecoveryIfNeeded()
+        if #available(macOS 27.3, *), usesNativeAssessment, hasCompletedSetup, !demoMode,
+           let delay = MenuBarLoginDiscovery.initialDelay(owners: initialOwners,
+               now: Date().timeIntervalSince1970, supportsTargetAccess: true) {
+            deferLoginDiscovery(by: delay)
+        }
         // Recover our own exact preference writes even if AX was revoked
         // while this application was stopped. Recovery never needs AX input.
         if needsLegacyPositionRecovery {
@@ -1001,16 +1015,17 @@ final class MenuTidyModel: ObservableObject {
                     try await completeHiddenLayoutRefresh(restored.requiresLayoutRefresh)
                     guard pending.isComplete && restored.isComplete else { throw MenuBarAccessError.rejected }
                     finishPositionRecovery(recoveryGeneration)
-                    if usesNativeVisibility { recoverNativeVisibilityAndRefresh() }
+                    if usesNativeVisibility { recoverNativeVisibilityAndRefresh(afterLaunch: true) }
                     else if accessibilityGranted { refreshMenuItems(collapseWhenFinished: startCollapsed && hasCompletedSetup) }
                 } catch {
                     await refreshAfterHiddenFailure(error)
                     positionRecoveryMessage = LocalizedMessage("上次隐藏位置尚未恢复：\(error.localizedMessage)")
                 }
             }
-        } else if usesNativeVisibility && hasManagedNativeTargets && !nativeStartupRecoveryScheduled {
-            recoverNativeVisibilityAndRefresh()
-        } else if accessibilityGranted {
+        } else if needsLaunchRestoreWithoutAccessibility ||
+                    (usesNativeVisibility && hasManagedNativeTargets && !nativeStartupRecoveryScheduled) {
+            recoverNativeVisibilityAndRefresh(afterLaunch: true)
+        } else if accessibilityGranted && loginDiscoveryDue == nil {
             refreshMenuItems(collapseWhenFinished: startCollapsed && hasCompletedSetup && !demoMode)
         }
         scheduleStartupPendingApplication()
@@ -1106,8 +1121,10 @@ final class MenuTidyModel: ObservableObject {
         startupPendingApplicationDue = nil
         startupPendingApplicationNeedsRefresh = true
         if available {
-            sessionResumeDue = maintenanceUptime + 2
-            Self.diagnosticLogger.notice("desktopSession paused=false generation=\(self.desktopSessionGeneration) resumeDelaySeconds=2")
+            let now = maintenanceUptime
+            let delay = max(2, (loginDiscoveryDue ?? now) - now)
+            sessionResumeDue = now + delay
+            Self.diagnosticLogger.notice("desktopSession paused=false generation=\(self.desktopSessionGeneration) resumeDelaySeconds=\(delay)")
         } else {
             sessionResumeDue = nil
             cancelPassiveIconCapture()
@@ -1311,8 +1328,26 @@ final class MenuTidyModel: ObservableObject {
     // Once we have released an assessment, the recovery scan must get the
     // next idle slot. A stream of ordinary discovery scans can otherwise
     // leave every saved icon visible while one late source is being read.
+    // At login the session hosts can still be invalidating per-client AX
+    // decisions even though the generic trust check is already positive.
+    // The assessment is active immediately. Batch workspace arrivals into
+    // the first read without adding a polling timer or delaying explicit UI.
+    private func deferLoginDiscovery(by delay: TimeInterval) {
+        guard accessibilityGranted else { return }
+        loginDiscoveryDue = maintenanceUptime + delay
+        Self.diagnosticLogger.notice("loginDiscovery deferred=true delay=\(delay)")
+        rescheduleMaintenanceTimer()
+    }
+
+    // Three distinct, configured applications reporting access disabled
+    // justify pausing background exploration, never a relaunch by themselves.
+    private var widespreadStartupDenials: Bool {
+        nativeStartupRecoveryScheduled && disabledDiscoveryOwners.count >= 3
+    }
+
     private var nativeInventoryRecoveryActive: Bool {
-        screenLayoutRecoveryScheduled || (nativeStartupRecoveryScheduled && nativeStartupRecoveryAttempt > 0)
+        loginDiscoveryDue != nil || screenLayoutRecoveryScheduled ||
+            (nativeStartupRecoveryScheduled && nativeStartupRecoveryAttempt > 0) || widespreadStartupDenials
     }
 
     private func rescheduleMaintenanceTimer() {
@@ -1337,6 +1372,7 @@ final class MenuTidyModel: ObservableObject {
         let canDiscover = accessibilityGranted && !panelInteractionBusy && !nativeInventoryRecoveryActive
         let canApply = !nativeStartupRecoveryScheduled && !screenLayoutRecoveryScheduled
         let recoveryDue: TimeInterval? = !sessionResumePending ? [
+            loginDiscoveryDue,
             needsPositionRevalidation || (trayDiscoveryNeeded && canDiscover)
                 ? lastRecoveryCheck + BackgroundMaintenanceSchedule.interactionInterval : nil,
             canDiscover ? launchDiscovery.nextAttemptAt.map {
@@ -1381,6 +1417,15 @@ final class MenuTidyModel: ObservableObject {
             runSessionResume(at: now)
             rescheduleMaintenanceTimer()
             return
+        }
+        if let due = loginDiscoveryDue, now >= due {
+            refreshPermissions()
+            if accessibilityGranted && !panelInteractionBusy && !screenLayoutRecoveryScheduled {
+                refreshMenuItems(collapseWhenFinished: startCollapsed && hasCompletedSetup && !demoMode)
+            } else {
+                loginDiscoveryDue = nil
+                if accessibilityGranted && !isRefreshing { trayDiscoveryNeeded = true }
+            }
         }
         if runScreenLayoutRecovery(at: now) {
             rescheduleMaintenanceTimer()
@@ -1441,8 +1486,7 @@ final class MenuTidyModel: ObservableObject {
             }
             screenLayoutRecoveryAssessmentReleased = true
             trayConnectionAttempts.removeAll()
-            nativeVisibilityEvidence.removeAll()
-            actualGroups.removeAll()
+            clearRestoredStartupEvidence(preservingInput: nativeStartupRecoveryScheduled && canPreserveStartupInputMenu())
             rebuildRows()
         }
         screenLayoutRecoveryDue = nil
@@ -1598,7 +1642,8 @@ final class MenuTidyModel: ObservableObject {
            let group = nativeTrayChoices.group(bundle: bundle), group != .visible {
             // Another process with this bundle may be a helper. Never open
             // the bundle-wide allow-list while its icon owner is still live.
-            if !hasExistingIconOwner(for: key), !nativeTargetIsRevealed(.application(bundle: bundle)),
+            if !(startupOwnsAssessment && nativeStartupRecoveryAttempt == 0), !hasExistingIconOwner(for: key),
+               !nativeTargetIsRevealed(.application(bundle: bundle)),
                nativeDiscoveryRevealBundles.insert(bundle).inserted {
                 refreshNativeAssessmentIfNeeded()
             }
@@ -1983,6 +2028,14 @@ final class MenuTidyModel: ObservableObject {
         guard !stopping, !preparingToTerminate, ensureDesktopSessionAvailable() else { return }
         guard !isRecoveringPositions, !isActivatingPanelItem, !isApplying, !isRefreshing, !isArranging else { return }
         guard accessibilityGranted else { managementError = LocalizedMessage("先在权限页开启辅助功能权限，再读取菜单栏图标。"); return }
+        if loginDiscoveryDue != nil {
+            loginDiscoveryDue = nil
+            let now = maintenanceUptime
+            trayDiscoveryNeeded = false
+            _ = launchDiscovery.consumeDue(at: now)
+            lastRecoveryCheck = now
+            if screenLayoutGeneration > 0 { refreshNativeAssessmentIfNeeded(force: true) }
+        }
         let refreshSessionGeneration = desktopSessionGeneration
         let refreshLayoutGeneration = screenLayoutGeneration
         requestPassiveCaptureAfterEvent()
@@ -2056,10 +2109,15 @@ final class MenuTidyModel: ObservableObject {
                     }
                 }
                 try self.checkImageRefreshCancellation()
-                try await self.scanNow(allowNativeOwnerRecovery: true, discover: discover)
+                try await self.scanNow(allowNativeOwnerRecovery: true, discover: discover,
+                    settlingStartupRelease: nativeStartupRecoveryAttempt != nil)
                 completedScans += 1
                 try await self.recoverInterruptedNativePanelActions()
                 try self.checkOperationDeadline()
+                if !prepareOverflow && nativeStartupRecoveryAttempt == nil && sessionResumeGeneration == nil {
+                    await self.reconnectStartupInputMenuIfNeeded()
+                    try self.checkOperationDeadline()
+                }
                 // Discovery can first restore our ownership for a departed
                 // process. ScreenCaptureKit and temporary
                 // native presentation belong only to explicit image refresh.
@@ -4067,7 +4125,8 @@ final class MenuTidyModel: ObservableObject {
 
     /// Keep the complete identity table for remote host references; only the
     /// selected owners receive a root AX inventory query this round.
-    func incrementalScanOwners(from allOwners: [MenuBarOwner], discover: Bool) -> [MenuBarOwner] {
+    func incrementalScanOwners(from allOwners: [MenuBarOwner], discover: Bool,
+                               forStartupRecovery: Bool = false) -> [MenuBarOwner] {
         let savedBundles = Set(rules.rules.values.compactMap(\.bundleIdentifier))
             .union(nativeTrayChoices.choices.keys)
         let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -4085,14 +4144,18 @@ final class MenuTidyModel: ObservableObject {
             if $0.launchTime != $1.launchTime { return $0.launchTime > $1.launchTime }
             return $0.pid < $1.pid
         }
+        // Only automatic startup retries omit the next unrelated batch. Keep
+        // its backlog for the next healthy scan or an explicit refresh.
+        let deferBackground = forStartupRecovery && widespreadStartupDenials
         let selected = scanSchedule.plan(current: sorted.map(ScanOwnerKey.init),
             priority: Set(sorted.filter { rank($0) < 4 }.map(ScanOwnerKey.init)).union(launchDiscovery.takeScanPriority()),
-            discover: discover)
+            discover: discover && !deferBackground)
         let byKey = Dictionary(sorted.map { (ScanOwnerKey($0), $0) }, uniquingKeysWith: { first, _ in first })
         return selected.compactMap { byKey[$0] }
     }
 
-    private func scanNow(allowNativeOwnerRecovery: Bool = false, discover: Bool = false) async throws {
+    private func scanNow(allowNativeOwnerRecovery: Bool = false, discover: Bool = false,
+                         settlingStartupRelease: Bool = false) async throws {
         let sessionGeneration = desktopSessionGeneration
         try requireDesktopSession(generation: sessionGeneration)
         registerDepartedNativeOwners()
@@ -4100,6 +4163,17 @@ final class MenuTidyModel: ObservableObject {
             !isRecoveringPositions && !isArranging && !preparingToTerminate && !stopping &&
             positionRecoveryMessage == nil {
             try await restoreDepartedNativeOwnersBeforeScan()
+            // The timer covered the normal settle interval, but an asynchronous
+            // replacement may only just have committed. Wait only the remainder.
+            if settlingStartupRelease, usesNativeAssessment,
+               let committedAt = nativeAssessmentStore.lastPartialReleaseUptime {
+                let remaining = Self.startupSettleRemaining(committedAt: committedAt, now: maintenanceUptime)
+                if remaining > 0 {
+                    try await Task.sleep(for: .seconds(remaining))
+                    try requireDesktopSession(generation: sessionGeneration)
+                    try checkOperationDeadline()
+                }
+            }
         } else {
             scheduleNativeOwnerRecoveryDiscoveryIfNeeded()
         }
@@ -4109,7 +4183,7 @@ final class MenuTidyModel: ObservableObject {
         let membershipAtStart = runningApplicationKeys
         let (owners, bands) = menuBarScanInputs()
         let scanOwners = testingEnvironment.map { $0.enumerationOwners ?? owners }
-            ?? incrementalScanOwners(from: owners, discover: discover)
+            ?? incrementalScanOwners(from: owners, discover: discover, forStartupRecovery: settlingStartupRelease)
         let previousSnapshots = snapshots
         let previousSnapshotOwnerKeys = snapshotOwnerKeys
         let newSnapshots: [MenuBarItemSnapshot]
@@ -4162,9 +4236,14 @@ final class MenuTidyModel: ObservableObject {
             }
         }
         var publishedIDs = Set(newSnapshots.map(\.id))
+        // A retained source can bridge concealment, never an explicit denial.
+        // An actual new source from this scan (including a sibling) still wins.
+        let deniedOwners = Set(ownerReadFailures.filter { $0.error == AXError.apiDisabled.rawValue }
+            .map { ScanOwnerKey($0.owner) })
         let retainedSnapshots = previousSnapshots.filter { snapshot in
             guard let ownerKey = previousSnapshotOwnerKeys[snapshot.processIdentifier] else { return false }
-            guard currentOwnerKeys.contains(ownerKey), !scannedOwnerKeys.contains(ownerKey) else { return false }
+            guard currentOwnerKeys.contains(ownerKey), !scannedOwnerKeys.contains(ownerKey),
+                  !deniedOwners.contains(ownerKey) else { return false }
             return publishedIDs.insert(snapshot.id).inserted
         }
         // Assessment owns an application, not the lifetime of its AX nodes.
@@ -4180,7 +4259,7 @@ final class MenuTidyModel: ObservableObject {
                   !observedBundlesThisScan.contains(bundle),
                   !publishedIDs.contains(snapshot.id),
                   let key = previousSnapshotOwnerKeys[snapshot.processIdentifier],
-                  currentOwnerKeys.contains(key),
+                  currentOwnerKeys.contains(key), !deniedOwners.contains(key),
                   nativeTargetIsManaged(.application(bundle: bundle)),
                   !nativeTargetIsRevealed(.application(bundle: bundle)),
                   (try? nativeAllowed(.application(bundle: bundle))) == false else { return nil }
@@ -4282,6 +4361,17 @@ final class MenuTidyModel: ObservableObject {
             liveOwnerKeys = runningApplicationKeys
             if let membershipAtStart, !observedOwnerKeys.isDisjoint(with: membershipAtStart.subtracting(liveOwnerKeys)) {
                 trayDiscoveryNeeded = true
+            }
+        } else if let membershipAtStart {
+            // didLaunch may arrive before runningApplications includes the
+            // process. A coalesced read in that gap must not consume its
+            // launch retries. Never use the notification as an AX source.
+            let waiting = launchDiscovery.pendingLaunches.filter {
+                membershipAtStart.contains($0) && !currentOwnerKeys.contains($0)
+            }
+            if !waiting.isEmpty {
+                let listedPIDs = Set(currentOwnerKeys.map(\.pid))
+                liveOwnerKeys.formUnion(waiting.filter { !listedPIDs.contains($0.pid) })
             }
         }
         launchDiscovery.reconcile(current: liveOwnerKeys, observed: observedOwnerKeys)
@@ -5022,6 +5112,9 @@ final class MenuTidyModel: ObservableObject {
         beforeTemporaryRevealCollapsed = nil
         if !panelInteractionBusy { collapseIfSafe() }
         isPanelPresented = true
+        if loginDiscoveryDue != nil && accessibilityGranted && !sessionResumePending {
+            refreshMenuItems()
+        }
         resetIdleTime()
         controlRouter.presentationChanged(isPresented: true)
         panelError = nil
@@ -5970,7 +6063,13 @@ final class MenuTidyModel: ObservableObject {
                     trayReconnectIDs.removeAll()
                     rebuildRows()
                 }
-                if !sessionResumePending && !isResumingPanelRecovery {
+                // Startup already owns a full rediscovery. Keep the assertion
+                // while the first read or its follow-up uses the new geometry.
+                if startupOwnsAssessment {
+                    if loginDiscoveryDue == nil && !nativeStartupRecoveryAssessmentReleased {
+                        refreshNativeAssessmentIfNeeded(force: true)
+                    }
+                } else if !sessionResumePending && !isResumingPanelRecovery && loginDiscoveryDue == nil {
                     screenLayoutRecoveryScheduled = true
                     screenLayoutRecoveryAttempt = 0
                     screenLayoutRecoveryDue = maintenanceUptime + BackgroundMaintenanceSchedule.interactionInterval
@@ -6173,7 +6272,7 @@ final class MenuTidyModel: ObservableObject {
     }
 
     private var hasTerminationJournals: Bool {
-        if let testingEnvironment { return !testingEnvironment.managedBundles.isEmpty }
+        if let testingEnvironment { return testingEnvironment.hasManagedTargets }
         return !positionStore.managedHiddenEntries.isEmpty || !positionStore.pendingTransactions.isEmpty ||
             !nativeVisibilityStore.managedBundles.isEmpty || !nativeSystemVisibilityStore.managedKeys.isEmpty ||
             nativeRecoveryIssue != nil
@@ -6308,6 +6407,7 @@ final class MenuTidyModel: ObservableObject {
         periodicPendingApplicationDue = nil
         periodicPendingApplicationGeneration += 1
         startupPendingApplicationFinished = true
+        loginDiscoveryDue = nil
         nativeStartupRecoveryDue = nil
         nativeStartupRecoveryAttempt = 0
         nativeStartupRecoveryScheduled = false
@@ -6383,6 +6483,16 @@ private extension MenuTidyModel {
         testingEnvironment?.nativeStartupRecoveryEnabled ?? true
     }
 
+    // A previous process can leave a receipt when it exits abnormally.
+    // Restoring our own write must not wait for a new Accessibility grant.
+    private var needsLaunchRestoreWithoutAccessibility: Bool {
+        usesNativeVisibility && !accessibilityGranted && hasManagedNativeTargets
+    }
+
+    private var startupOwnsAssessment: Bool {
+        nativeStartupRecoveryScheduled && (usesNativeAssessment || testingEnvironment?.nativeAssessmentAuthoritative == true)
+    }
+
     private func scheduleNativeStartupRecoveryIfNeeded() {
         guard nativeStartupRecoveryIsEnabled, usesNativeVisibility, started,
               !stopping, !preparingToTerminate, desktopSessionAvailable,
@@ -6414,6 +6524,118 @@ private extension MenuTidyModel {
               !nativeStartupRecoveryAssessmentReleased else { return }
         nativeAssessmentStore.syncDesiredHiddenBundles(desiredNativeAssessmentBundles)
         nativeAssessmentStore.refresh(observedBundles: Set(currentRunningApplicationOwners().compactMap(\.bundleIdentifier)))
+    }
+
+    // The input menu belongs to its own system host. It does not need a
+    // third-party assessment release. Only reconnect a confirmed saved rule,
+    // never a draft, inherited journal, stale snapshot or unrelated module.
+    private var savedStartupInputRule: ItemRule? {
+        let id = MenuItemIdentity.systemInputMenuID
+        guard let rule = rules.rule(for: id), rule.visibility != .visible,
+              rule.bundleIdentifier == "com.apple.TextInputMenuAgent",
+              draftPersistenceIssue == nil, !pendingDrafts.records.contains(where: { $0.rule.id == id }),
+              trayPlacementQueue.desiredGroup(id: id) == nil, trayPlacementFailure(id: id) == nil,
+              !trayPlacementNeedsOwnershipRepair(id: id), itemsByID[id]?.group == rule.visibility else { return nil }
+        return rule
+    }
+
+    private func reconnectStartupInputMenuIfNeeded() async {
+        let id = MenuItemIdentity.systemInputMenuID
+        let target = NativeVisibilityTarget.system(key: "TextInputMenu")
+        guard nativeStartupRecoveryScheduled, nativeStartupRecoveryAttempt == 0, !startupInputMenuAttempted,
+              !screenLayoutRecoveryScheduled, !sessionResumePending, !isPanelPresented, !contextMenuVisible,
+              !temporarilyRevealingAll, !settingsVisible, !quitScheduled, trayPlacementSelectionAllowed,
+              trayPlacementTask == nil, accessibilityGranted, nativeRecoveryIssue == nil,
+              let rule = savedStartupInputRule, !nativeTargetIsManaged(target),
+              testingEnvironment != nil || (nativeSystemVisibilityStore.managedKeys.isEmpty &&
+                  nativeVisibilityStore.managedBundles.isEmpty && nativeSystemVisibilityStore.accessAvailable(key: "TextInputMenu")),
+              let source = snapshots.first(where: { $0.id == id }), source.persistentIdentity,
+              source.canMove, source.ownIdentifier == nil, source.bundleIdentifier == rule.bundleIdentifier,
+              let identity = observedItemIdentity(source), snapshotOwnerKeys[source.processIdentifier] == ScanOwnerKey(identity),
+              ownerIsCurrent(identity), (try? nativeAllowed(target)) == true else { return }
+        startupInputMenuAttempted = true
+        let layout = screenLayoutGeneration
+        let session = desktopSessionGeneration
+        var attemptedWrite = false
+        do {
+            guard await nativeTarget(for: source) == target else { return }
+            if testingEnvironment == nil { try await access.validateItemActionSupport(id: id) }
+            try checkOperationDeadline()
+            guard session == desktopSessionGeneration, layout == screenLayoutGeneration, !quitScheduled,
+                  trayPlacementSelectionAllowed, !isPanelPresented, !settingsVisible, !contextMenuVisible,
+                  savedStartupInputRule == rule, ownerIsCurrent(identity), !nativeTargetIsManaged(target),
+                  accessibilityGranted, testingEnvironment != nil || AXIsProcessTrusted() else { return }
+            attemptedWrite = true
+            guard try hideNativeTarget(target) else { return }
+            try await waitForNativeVisibility(id: id, target: target, identity: identity, visible: false)
+            try checkOperationDeadline()
+            guard session == desktopSessionGeneration,
+                  savedStartupInputRule == rule, ownerIsCurrent(identity), !stopping, !preparingToTerminate else {
+                throw MenuBarAccessError.cancelled
+            }
+            nativeVisibilityEvidence[id] = NativeVisibilityEvidence(identity: identity, target: target, group: rule.visibility)
+            actualGroups[id] = rule.visibility
+            rebuildRows()
+            Self.diagnosticLogger.notice("nativeStartupInput confirmed=true")
+        } catch {
+            if attemptedWrite { await recoverUnconfirmedNativeTarget(target) }
+            Self.diagnosticLogger.notice("nativeStartupInput confirmed=false attemptedWrite=\(attemptedWrite)")
+        }
+    }
+
+    private func canPreserveStartupInputMenu() -> Bool {
+        let id = MenuItemIdentity.systemInputMenuID
+        let target = NativeVisibilityTarget.system(key: "TextInputMenu")
+        guard let evidence = nativeVisibilityEvidence[id], evidence.target == target,
+              evidence.group == savedStartupInputRule?.visibility,
+              ownerIsCurrent(evidence.identity), nativeTargetIsManaged(target),
+              !nativeOwnerRecoveries.pendingTargets.contains(target),
+              interruptedNativePanelRecoveries[target] == nil else { return false }
+        if let testingEnvironment {
+            guard let input = testingEnvironment.inputMenu else { return false }
+            return input.receiptMatches && input.sourceVerified && !input.allowed
+        }
+        return nativeSystemVisibilityStore.canPreserveHiddenInputMenu()
+    }
+
+    private func clearRestoredStartupEvidence(preservingInput: Bool) {
+        let id = MenuItemIdentity.systemInputMenuID
+        nativeVisibilityEvidence = nativeVisibilityEvidence.filter { preservingInput && $0.key == id }
+        actualGroups = nativeVisibilityEvidence.mapValues(\.group)
+    }
+
+    // An application-wide assessment can hide its own AX sources. Releasing
+    // a healthy assertion just to rediscover the same live owners flashes all
+    // their icons. Preserve only inventory actually published by this process.
+    // Returning nil keeps the conservative journal/assessment recovery path.
+    private func startupDiscoveryGaps(preservingInput: Bool) -> Set<String>? {
+        guard mayApplyNativeAssessment, nativeChoicesLoadIssue == nil,
+              !nativeAssessmentActivationPending, nativeRecoveryIssue == nil,
+              nativeOwnerRecoveries.pendingTargets.isEmpty, interruptedNativePanelRecoveries.isEmpty,
+              !nativeStartupRecoveryAssessmentReleased, !snapshotOwnerKeys.isEmpty else { return nil }
+        if let testingEnvironment {
+            guard testingEnvironment.nativeAssessmentAuthoritative, testingEnvironment.revealedBundles.isEmpty,
+                  preservingInput || testingEnvironment.inputMenu?.managed != true else { return nil }
+        } else {
+            guard usesNativeAssessment, nativeAssessmentStore.isActive, !nativeAssessmentStore.needsRecovery,
+                  nativeAssessmentStore.revealedBundles.isEmpty, nativeVisibilityStore.managedBundles.isEmpty,
+                  preservingInput || nativeSystemVisibilityStore.managedKeys.isEmpty else { return nil }
+        }
+        let running = testingEnvironment?.runningBundles ??
+            Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        let expected = nativeTrayChoices.hiddenBundles.intersection(running)
+        var kept = Set<String>()
+        for source in snapshots where source.canMove && source.ownIdentifier == nil {
+            guard let bundle = source.bundleIdentifier, expected.contains(bundle), !kept.contains(bundle),
+                  let key = snapshotOwnerKeys[source.processIdentifier], key.bundleIdentifier == bundle,
+                  let current = observedItemIdentity(source), ScanOwnerKey(current) == key,
+                  ownerIsCurrent(current), !nativeDiscoveryRevealBundles.contains(bundle),
+                  nativeTargetIsManaged(.application(bundle: bundle)),
+                  (try? nativeAllowed(.application(bundle: bundle))) == false else { continue }
+            kept.insert(bundle)
+        }
+        guard !kept.isEmpty else { return nil }
+        return expected.subtracting(kept)
     }
 
     private func runNativeStartupRecovery(at now: TimeInterval) {
@@ -6450,29 +6672,35 @@ private extension MenuTidyModel {
         nativeStartupRecoveryAttempt += 1
         let attempt = nativeStartupRecoveryAttempt
         Self.diagnosticLogger.notice("nativeStartupRebind started=true attempt=\(attempt)")
-        let releaseAssessment = usesNativeAssessment
-        let rebindSucceeded = restoreAllNativeTargets(
-            releaseAssessment: releaseAssessment)
-        if releaseAssessment {
-            // The assessment is process-owned. A new process may have
-            // reasserted saved choices during the startup hold, so the
-            // successful or failed journal recovery must still leave the
-            // assessment released while MenuBarAgent rebuilds its AX tree.
-            nativeStartupRecoveryAssessmentReleased = true
-        }
-        nativeStartupRecoveryRebindSucceeded = rebindSucceeded
-        if !rebindSucceeded {
-            Self.diagnosticLogger.notice("nativeStartupRebind rebindSucceeded=false scanAfterFailure=true")
+        let preserveInput = canPreserveStartupInputMenu()
+        let needsSettle: Bool
+        if let missing = startupDiscoveryGaps(preservingInput: preserveInput) {
+            let newlyReleased = missing.subtracting(nativeDiscoveryRevealBundles)
+            if !newlyReleased.isEmpty { revealForStartupDiscovery(newlyReleased) }
+            nativeStartupRecoveryRebindSucceeded = true
+            needsSettle = !newlyReleased.isEmpty
+            Self.diagnosticLogger.notice("nativeStartupRebind preservedAssessment=true missing=\(missing.count) releasedCount=\(newlyReleased.count) preservedInput=\(preserveInput)")
         } else {
-            retireRestoredConnectionAttempts()
+            let releaseAssessment = usesNativeAssessment
+            nativeStartupRecoveryRebindSucceeded = restoreAllNativeTargets(
+                releaseAssessment: releaseAssessment, preserveStartupInput: preserveInput)
+            // An incomplete journal recovery must still leave the assertion
+            // released while MenuBarAgent rebuilds its AX tree.
+            if releaseAssessment { nativeStartupRecoveryAssessmentReleased = true }
+            if !nativeStartupRecoveryRebindSucceeded {
+                Self.diagnosticLogger.notice("nativeStartupRebind rebindSucceeded=false scanAfterFailure=true")
+            } else {
+                retireRestoredConnectionAttempts()
+            }
+            clearRestoredStartupEvidence(preservingInput: preserveInput)
+            rebuildRows()
+            needsSettle = true
         }
-        nativeVisibilityEvidence.removeAll()
-        actualGroups.removeAll()
-        rebuildRows()
-        if testingEnvironment != nil {
+        if testingEnvironment != nil || !needsSettle {
             nativeStartupRecoveryScanPending = false
+            trayDiscoveryNeeded = false
             refreshMenuItems(nativeStartupRecoveryAttempt: attempt,
-                nativeStartupRecoveryRebindSucceeded: rebindSucceeded)
+                nativeStartupRecoveryRebindSucceeded: nativeStartupRecoveryRebindSucceeded)
             return
         }
         // MenuBarAgent updates its AX tree asynchronously after the native
@@ -6481,8 +6709,21 @@ private extension MenuTidyModel {
         // look incomplete. Keep the assertion released and let the next
         // maintenance tick start the scan after the tree has settled.
         nativeStartupRecoveryScanPending = true
-        nativeStartupRecoveryDue = now + Self.nativeStartupReleaseSettleDelay
+        nativeStartupRecoveryDue = maintenanceUptime + Self.nativeStartupReleaseSettleDelay
         Self.diagnosticLogger.notice("nativeStartupRebind released=true scanDue=\(self.nativeStartupRecoveryDue ?? 0)")
+    }
+
+    private func revealForStartupDiscovery(_ missing: Set<String>) {
+        nativeDiscoveryRevealBundles.formUnion(missing)
+        if let testingEnvironment {
+            for bundle in testingEnvironment.managedBundles.intersection(missing) {
+                testingEnvironment.managedBundles.remove(bundle)
+                testingEnvironment.allowed[bundle] = true
+                testingEnvironment.restoredBundles.append(bundle)
+            }
+        } else {
+            refreshNativeAssessmentIfNeeded()
+        }
     }
 
     private func retireRestoredConnectionAttempts() {
@@ -6535,11 +6776,10 @@ private extension MenuTidyModel {
                 // confirmed owners. Subsequent attempts only need to scan the
                 // missing applications, without another global release.
                 if usesNativeAssessment || testingEnvironment?.nativeAssessmentAuthoritative == true {
-                    nativeDiscoveryRevealBundles.formUnion(missingRunningBundles)
                     nativeStartupRecoveryAssessmentReleased = false
                     nativeStartupRecoveryAttempt = attempt + 1
                     nativeStartupRecoveryScanPending = true
-                    refreshNativeAssessmentIfNeeded()
+                    revealForStartupDiscovery(missingRunningBundles)
                 }
                 nativeStartupRecoveryDue = maintenanceUptime + Self.nativeStartupRetryDelays[attempt - 1]
                 Self.diagnosticLogger.notice("nativeStartupRebind retry=true reason=inventory-incomplete attempt=\(attempt) nextDue=\(self.nativeStartupRecoveryDue ?? 0)")
@@ -6652,13 +6892,17 @@ private extension MenuTidyModel {
         return nativeVisibilityStore.pendingRecoveryIssue ?? nativeSystemVisibilityStore.pendingRecoveryIssue
     }
     var hasManagedNativeTargets: Bool {
-        if let testingEnvironment { return !testingEnvironment.managedBundles.isEmpty }
+        if let testingEnvironment { return testingEnvironment.hasManagedTargets }
         return !nativeAssessmentStore.managedBundles.isEmpty || !nativeVisibilityStore.managedBundles.isEmpty ||
             !nativeSystemVisibilityStore.managedKeys.isEmpty
     }
 
     var managedNativeTargets: Set<NativeVisibilityTarget> {
-        if let testingEnvironment { return Set(testingEnvironment.managedBundles.map { .application(bundle: $0) }) }
+        if let testingEnvironment {
+            var targets = Set(testingEnvironment.managedBundles.map { NativeVisibilityTarget.application(bundle: $0) })
+            if testingEnvironment.inputMenu?.managed == true { targets.insert(.system(key: "TextInputMenu")) }
+            return targets
+        }
         return Set(nativeAssessmentStore.managedBundles.map { .application(bundle: $0) })
             .union(nativeVisibilityStore.managedBundles.map { .application(bundle: $0) })
             .union(nativeSystemVisibilityStore.managedKeys.map { .system(key: $0) })
@@ -6762,6 +7006,9 @@ private extension MenuTidyModel {
     }
 
     func nativeTarget(for source: MenuBarItemSnapshot) async -> NativeVisibilityTarget? {
+        if source.id == MenuItemIdentity.systemInputMenuID, testingEnvironment?.inputMenu?.sourceVerified == true {
+            return .system(key: "TextInputMenu")
+        }
         if testingEnvironment == nil, let key = await access.nativeSystemVisibilityKey(id: source.id) { return .system(key: key) }
         guard let bundle = source.bundleIdentifier, bundle != Bundle.main.bundleIdentifier,
               !bundle.lowercased().hasPrefix("com.apple."), bundle.lowercased() != "com.apple" else { return nil }
@@ -6770,6 +7017,7 @@ private extension MenuTidyModel {
 
     func nativeTargetIsManaged(_ target: NativeVisibilityTarget) -> Bool {
         if let testingEnvironment {
+            if target == .system(key: "TextInputMenu") { return testingEnvironment.inputMenu?.managed == true }
             if case .application(let bundle) = target { return testingEnvironment.managedBundles.contains(bundle) }
             return false
         }
@@ -6792,6 +7040,7 @@ private extension MenuTidyModel {
     }
     func nativeAllowed(_ target: NativeVisibilityTarget) throws -> Bool {
         if let testingEnvironment {
+            if target == .system(key: "TextInputMenu"), let input = testingEnvironment.inputMenu { return input.allowed }
             guard case .application(let bundle) = target else { throw MenuBarAccessError.rejected }
             return testingEnvironment.allowed[bundle] ?? true
         }
@@ -6807,6 +7056,7 @@ private extension MenuTidyModel {
     }
     func hideNativeTarget(_ target: NativeVisibilityTarget) throws -> Bool {
         if let testingEnvironment {
+            if target == .system(key: "TextInputMenu"), let input = testingEnvironment.inputMenu { return input.hide() }
             guard case .application(let bundle) = target else { throw MenuBarAccessError.rejected }
             guard testingEnvironment.managedBundles.contains(bundle) || testingEnvironment.allowed[bundle] != false else { return false }
             testingEnvironment.managedBundles.insert(bundle)
@@ -6863,6 +7113,7 @@ private extension MenuTidyModel {
     }
     func restoreNativeTarget(_ target: NativeVisibilityTarget) throws {
         if let testingEnvironment {
+            if target == .system(key: "TextInputMenu"), let input = testingEnvironment.inputMenu { return input.restore() }
             guard case .application(let bundle) = target else { throw MenuBarAccessError.rejected }
             try testingEnvironment.beforeRestore?()
             if testingEnvironment.managedBundles.remove(bundle) != nil { testingEnvironment.allowed[bundle] = true }
@@ -6901,8 +7152,9 @@ private extension MenuTidyModel {
         } catch { succeeded = false }
         return succeeded
     }
-    func restoreAllNativeTargets(releaseAssessment: Bool = true) -> Bool {
+    func restoreAllNativeTargets(releaseAssessment: Bool = true, preserveStartupInput: Bool = false) -> Bool {
         if let testingEnvironment {
+            if !preserveStartupInput { testingEnvironment.inputMenu?.restore() }
             var succeeded = true
             for bundle in testingEnvironment.managedBundles {
                 do { try restoreNativeTarget(.application(bundle: bundle)) }
@@ -6917,7 +7169,7 @@ private extension MenuTidyModel {
             nativeAssessmentActivationPending = false
         }
         let applications = nativeVisibilityStore.restoreAll()
-        let systems = nativeSystemVisibilityStore.restoreAll()
+        let systems = preserveStartupInput ? [] : nativeSystemVisibilityStore.restoreAll()
         if !systems.isEmpty { recheckNativeVisibilityAccess() }
         let restored = reloadsSucceeded && applications.isEmpty && systems.isEmpty && nativeRecoveryIssue == nil
         if restored {
@@ -7142,7 +7394,7 @@ private extension MenuTidyModel {
                         throw MenuTidyManagementError.positionApplication(LocalizedMessage("同一应用的多个图标共用显示开关，请统一选择常驻或托盘。"))
                     }
                 case .system(let key):
-                    guard nativeSystemVisibilityStore.accessAvailable(key: key) else {
+                    guard testingEnvironment?.inputMenu?.sourceVerified ?? nativeSystemVisibilityStore.accessAvailable(key: key) else {
                         nativeSystemVisibilityAccessNeeded = true
                         nativeSystemVisibilityAccessKey = key
                         nativeSystemVisibilityAccessMessage = LocalizedMessage("需要允许访问此系统图标的显示设置，当前选择已保留。")
@@ -7377,6 +7629,7 @@ private extension MenuTidyModel {
         let sessionGeneration = desktopSessionGeneration
         let deadline = ProcessInfo.processInfo.systemUptime + 2.5
         var consecutive = 0
+        var confirmationLayout = screenLayoutGeneration
         var refreshed = false
         var observedVisibleDuringHide = false
         let applicationAssessmentAuthoritative: Bool = {
@@ -7440,7 +7693,12 @@ private extension MenuTidyModel {
             try requireDesktopSession(generation: sessionGeneration)
             try checkOperationDeadline()
             if !visible, observed == true { observedVisibleDuringHide = true }
-            let agrees = allowed == visible && observed == visible
+            // A display change does not undo a system preference. Discard
+            // observations spanning it and require two fresh confirmations
+            // on the new layout within the same deadline.
+            let layoutChanged = target == .system(key: "TextInputMenu") && confirmationLayout != screenLayoutGeneration
+            confirmationLayout = screenLayoutGeneration
+            let agrees = !layoutChanged && allowed == visible && observed == visible
             consecutive = agrees ? consecutive + 1 : 0
             if consecutive >= 2 { return }
             // Native showing may replace a source or host binding. Refresh at
@@ -7458,7 +7716,7 @@ private extension MenuTidyModel {
                 : LocalizedMessage("系统尚未完成隐藏，已恢复图标，选择已保留；可重试。")))
     }
 
-    func recoverNativeVisibilityAndRefresh(reconnect: Bool = true) {
+    func recoverNativeVisibilityAndRefresh(reconnect: Bool = true, afterLaunch: Bool = false) {
         guard restoreAllNativeTargets() else {
             positionRecoveryMessage = LocalizedMessage("上次图标显示设置尚未恢复，请重试恢复。")
             return
@@ -7473,7 +7731,9 @@ private extension MenuTidyModel {
             }
             managementMessage = LocalizedMessage("图标已恢复显示。关闭目标菜单后，可在对应图标旁重试连接。")
         }
-        if accessibilityGranted { refreshMenuItems(collapseWhenFinished: startCollapsed && hasCompletedSetup) }
+        if accessibilityGranted && (!afterLaunch || loginDiscoveryDue == nil) {
+            refreshMenuItems(collapseWhenFinished: startCollapsed && hasCompletedSetup)
+        }
     }
 
     func restoreNativeAfterPermissionLoss() {
@@ -7719,33 +7979,70 @@ private extension MenuTidyModel {
                 self.clientRecoveryTask = nil
                 self.reconnectingOwner = nil
             }
-            let confirmed: Bool
+            let authorized: Bool
             if let testingEnvironment = self.testingEnvironment {
+                authorized = await testingEnvironment.ownerTrustAllowsProbe(owner)
+            } else {
+                authorized = await self.access.ownerTrustAllowsProbe(owner)
+            }
+            guard !Task.isCancelled, generation == self.desktopSessionGeneration,
+                  self.ensureDesktopSessionAvailable(),
+                  self.clientRecoveryIsSafe(userInitiated: userInitiated),
+                  self.clientRecoveryOwnerIsCurrent(owner) else { return }
+            let confirmed: Bool
+            if !authorized {
+                confirmed = false
+            } else if let testingEnvironment = self.testingEnvironment {
                 confirmed = await testingEnvironment.probeFreshMenuBarClient?(owner) ?? false
             } else {
                 confirmed = await MenuBarClientRecovery.freshClientSeesItem(owner)
+            }
+            guard !Task.isCancelled else { return }
+            // A fresh client may simply have arrived after a login-time
+            // permission transition. Reproduce the failure in this client
+            // before spending the one-per-boot handoff.
+            let check: MenuBarDeniedOwnerCheck
+            if confirmed {
+                guard generation == self.desktopSessionGeneration,
+                      self.ensureDesktopSessionAvailable(),
+                      self.clientRecoveryIsSafe(userInitiated: userInitiated),
+                      self.clientRecoveryOwnerIsCurrent(owner) else { return }
+                if let environment = self.testingEnvironment {
+                    check = await environment.recheckDeniedOwner(owner)
+                } else {
+                    check = await self.access.recheckDeniedOwner(owner)
+                }
+            } else {
+                check = .unconfirmed
             }
             guard !Task.isCancelled else { return }
             await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
                 Self.scheduleQuitOnRunLoop {
                     defer { done.resume() }
                     self.finishMenuBarClientRecovery(owner: owner, userInitiated: userInitiated,
-                        generation: generation, confirmed: confirmed)
+                        generation: generation, check: check)
                 }
             }
         }
     }
 
     private func finishMenuBarClientRecovery(owner: MenuBarClientRecoveryPolicy.Owner,
-                                             userInitiated: Bool, generation: Int, confirmed: Bool) {
+                                             userInitiated: Bool, generation: Int, check: MenuBarDeniedOwnerCheck) {
         guard clientRecoveryTask?.isCancelled == false, generation == desktopSessionGeneration,
               ensureDesktopSessionAvailable(), clientRecoveryIsSafe(userInitiated: userInitiated),
               clientRecoveryOwnerIsCurrent(owner),
               disabledDiscoveryOwners[owner.bundleIdentifier] == owner,
               !snapshots.contains(where: { $0.bundleIdentifier == owner.bundleIdentifier }) else { return }
-        guard confirmed else {
+        guard check == .stillDenied else {
             clientRecoveryPolicy.markChecked(owner)
-            if userInitiated {
+            if check == .readable {
+                Self.diagnosticLogger.notice("menuBarClientRecovery rootReadable=true refreshRequested=true")
+                // This discovery also covers the immediate read queued for
+                // missing startup owners. Keep their per-process retries until
+                // they are observed, and let later arrivals queue new work.
+                if trayDiscoveryNeeded { trayDiscoveryNeeded = false }
+                refreshMenuItems()
+            } else if userInitiated {
                 managementMessage = LocalizedMessage("尚未取得可见图标的独立确认，已保留选择并继续发现。")
             }
             return

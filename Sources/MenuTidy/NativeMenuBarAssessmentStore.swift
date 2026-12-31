@@ -73,6 +73,7 @@ final class NativeMenuBarAssessmentStore {
     private var assertion: Assertion?
     private var ownership = NativeMenuBarAssessmentOwnership(ownedBundles: [], hiddenBundles: [], revealedBundles: [])
     private var committedHiddenBundles: Set<String> = []
+    private(set) var lastPartialReleaseUptime: TimeInterval?
     // Snapshots replace one another. Early workspace arrivals need protection
     // only until the next activation can read NSWorkspace for itself.
     private var observedBundles: Set<String> = []
@@ -407,6 +408,9 @@ final class NativeMenuBarAssessmentStore {
                 if pendingForces == forces { pendingForces = 0 }
                 let recovered = lastError != nil
                 ownership = next
+                if !committedHiddenBundles.isSubset(of: next.hiddenBundles) {
+                    lastPartialReleaseUptime = ProcessInfo.processInfo.systemUptime
+                }
                 committedHiddenBundles = next.hiddenBundles
                 retry?.task?.cancel()
                 retry = nil
@@ -571,6 +575,7 @@ final class NativeMenuBarAssessmentStore {
     private func releaseAssertion() {
         assertion?.invalidate()
         assertion = nil
+        lastPartialReleaseUptime = nil
         committedHiddenBundles.removeAll()
         allowedBundles.removeAll()
     }

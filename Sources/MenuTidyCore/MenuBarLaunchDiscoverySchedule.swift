@@ -42,9 +42,13 @@ public struct MenuBarLaunchDiscoverySchedule<Owner: Hashable & Sendable>: Sendab
         persistentAttempts[owner] = now + delay
     }
 
-    public var targets: Set<Owner> {
-        Set(attempts.keys).union(persistentAttempts.keys).union(backgroundAttempts.keys)
+    /// A launch notification can precede the workspace inventory. Only its
+    /// bounded retries can bridge that gap, never a persistent retry alone.
+    public var pendingLaunches: Set<Owner> {
+        Set(attempts.keys).union(backgroundAttempts.keys)
     }
+
+    public var targets: Set<Owner> { pendingLaunches.union(persistentAttempts.keys) }
 
     /// Consuming the final deadline removes the retry but that owner still
     /// needs a place in the scan, even when the ordinary discovery batch is full.

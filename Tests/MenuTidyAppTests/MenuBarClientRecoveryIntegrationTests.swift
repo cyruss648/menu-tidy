@@ -10,14 +10,22 @@ final class MenuBarClientRecoveryIntegrationTests: XCTestCase {
         let f = try Fixture()
         defer { f.dispose() }
         var probes = 0
+        var rechecks = 0
         var relaunches = 0
         f.system.probeFreshMenuBarClient = { owner in
             probes += 1
             XCTAssertEqual(owner.pid, f.owner.pid)
             return true
         }
+        f.system.recheckDeniedOwner = { owner in
+            XCTAssertEqual(probes, 1)
+            XCTAssertEqual(owner, .init(pid: f.owner.pid, bundleIdentifier: f.bundle, launchTime: f.owner.launchTime))
+            rechecks += 1
+            return .stillDenied
+        }
         f.model.onReconnectMenuBarClient = { showSettings, _ in
             XCTAssertFalse(showSettings)
+            XCTAssertEqual(rechecks, 1)
             XCTAssertEqual(f.defaults.string(forKey: "menuBarClientRecoveryBoot.v1"),
                 f.system.clientRecoveryBootIdentifier, "The budget must be persisted before an immediate quit")
             relaunches += 1
@@ -28,6 +36,7 @@ final class MenuBarClientRecoveryIntegrationTests: XCTestCase {
             XCTAssertEqual(relaunches, attempt < 3 ? 0 : 1)
         }
         XCTAssertEqual(probes, 1)
+        XCTAssertEqual(rechecks, 1)
         let row = try XCTUnwrap(f.model.managementItems.first)
         XCTAssertTrue(row.isAwaitingDiscovery)
         XCTAssertFalse(row.canMove)
@@ -274,9 +283,235 @@ final class MenuBarClientRecoveryIntegrationTests: XCTestCase {
             if !hasFailure { f.system.ownerReadFailures = [] }
             var probes = 0
             f.system.probeFreshMenuBarClient = { _ in probes += 1; return false }
+            f.system.recheckDeniedOwner = { _ in
+                XCTFail("Only a successful fresh-client probe warrants another local read")
+                return .unconfirmed
+            }
             f.model.onReconnectMenuBarClient = { _, _ in XCTFail("An absent icon is not a broken client"); return true }
             for _ in 0..<5 { await f.refresh() }
             XCTAssertEqual(probes, hasFailure ? 1 : 0)
+        }
+    }
+
+    @MainActor
+    func testMissingOwnerTrustBlocksAutomaticAndManualProbesUntilExplicitRetryAfterGrant() async throws {
+        let f = try Fixture()
+        defer { f.dispose() }
+        let key = "menuBarClientRecoveryBoot.v1"
+        f.defaults.set("previous-boot", forKey: key)
+        var granted = false
+        var trustChecks = 0
+        var probes = 0
+        var rechecks = 0
+        var handoffs: [Bool] = []
+        f.system.ownerTrustAllowsProbe = { owner in
+            XCTAssertEqual(owner, .init(pid: f.owner.pid, bundleIdentifier: f.bundle, launchTime: f.owner.launchTime))
+            trustChecks += 1
+            return granted
+        }
+        f.system.probeFreshMenuBarClient = { _ in probes += 1; return true }
+        f.system.recheckDeniedOwner = { _ in rechecks += 1; return .stillDenied }
+        f.model.onReconnectMenuBarClient = { showSettings, _ in handoffs.append(showSettings); return true }
+        for _ in 0..<3 { await f.refresh() }
+        XCTAssertEqual(trustChecks, 1)
+        XCTAssertEqual(probes, 0)
+        XCTAssertEqual(f.defaults.string(forKey: key), "previous-boot")
+
+        f.model.settingsVisible = true
+        let row = try XCTUnwrap(f.model.managementItems.first)
+        f.model.reconnectMenuBarClient(id: row.id)
+        await f.model.waitForTestingOperations()
+        XCTAssertEqual(trustChecks, 2)
+        XCTAssertEqual(probes, 0)
+        XCTAssertEqual(rechecks, 0)
+        XCTAssertTrue(handoffs.isEmpty)
+        XCTAssertFalse(f.model.isReconnectingMenuBarClient)
+        XCTAssertEqual(f.defaults.string(forKey: key), "previous-boot")
+
+        granted = true
+        f.model.reconnectMenuBarClient(id: row.id)
+        await f.model.waitForTestingOperations()
+        XCTAssertEqual(trustChecks, 3)
+        XCTAssertEqual(probes, 1)
+        XCTAssertEqual(rechecks, 1)
+        XCTAssertEqual(handoffs, [true])
+        XCTAssertEqual(f.defaults.string(forKey: key), f.system.clientRecoveryBootIdentifier)
+    }
+
+    @MainActor
+    func testSessionUnavailableBeforeLockNotificationSkipsLocalReadAfterFreshProbe() async throws {
+        let f = try Fixture()
+        defer { f.dispose() }
+        var probes = 0
+        var rechecks = 0
+        f.system.probeFreshMenuBarClient = { _ in
+            probes += 1
+            // The system is already locked, but the model has not received the notification.
+            f.system.desktopSessionAvailable = false
+            return true
+        }
+        f.system.recheckDeniedOwner = { _ in rechecks += 1; return .stillDenied }
+        f.model.onReconnectMenuBarClient = { _, _ in
+            XCTFail("A locked desktop cannot authorize recovery")
+            return true
+        }
+        for _ in 0..<3 { await f.refresh() }
+        XCTAssertEqual(probes, 1)
+        XCTAssertEqual(rechecks, 0)
+        XCTAssertFalse(f.model.isReconnectingMenuBarClient)
+        XCTAssertNil(f.defaults.string(forKey: "menuBarClientRecoveryBoot.v1"))
+    }
+
+    @MainActor
+    func testReadableLocalOwnerAfterFreshProbeRefreshesOnceWithoutRelaunch() async throws {
+        for manual in [false, true] {
+            let f = try Fixture()
+            defer { f.dispose() }
+            f.model.settingsVisible = manual
+            var scans = 0
+            var rechecks = 0
+            f.system.beforeScan = { if f.model.isRefreshing { scans += 1 } }
+            f.system.probeFreshMenuBarClient = { _ in true }
+            f.system.recheckDeniedOwner = { owner in
+                rechecks += 1
+                f.system.ownerReadFailures = []
+                f.system.snapshots = [MenuBarItemSnapshot(id: "owner", processIdentifier: owner.pid,
+                    name: "Fixture", ownerName: "Fixture", bundleIdentifier: owner.bundleIdentifier,
+                    frame: CGRect(x: 0, y: 0, width: 24, height: 24), hasReliableGeometry: true,
+                    canMove: true, detail: "", persistentIdentity: false, ownIdentifier: nil)]
+                return .readable
+            }
+            f.model.onReconnectMenuBarClient = { _, _ in
+                XCTFail("The original client can already read this icon")
+                return true
+            }
+            for _ in 0..<3 { await f.refresh() }
+            if manual {
+                XCTAssertEqual(rechecks, 0)
+                let row = try XCTUnwrap(f.model.managementItems.first)
+                f.model.reconnectMenuBarClient(id: row.id)
+            }
+            await f.model.waitForTestingOperations()
+            XCTAssertEqual(rechecks, 1)
+            XCTAssertEqual(scans, 4)
+            let row = try XCTUnwrap(f.model.managementItems.first)
+            XCTAssertEqual(row.id, "owner")
+            XCTAssertEqual(row.group, .collapsible)
+            XCTAssertFalse(row.isAwaitingDiscovery)
+            XCTAssertFalse(f.model.trayDiscoveryConnectionFailed(id: row.id))
+            XCTAssertFalse(f.model.isReconnectingMenuBarClient)
+            XCTAssertNil(f.defaults.string(forKey: "menuBarClientRecoveryBoot.v1"))
+        }
+    }
+
+    @MainActor
+    func testReadableRecheckFollowedByAnotherDenialRefreshesOnlyOnceAndAllowsManualRetry() async throws {
+        let f = try Fixture()
+        defer { f.dispose() }
+        var scans = 0
+        var probes = 0
+        var rechecks = 0
+        var handoffs: [Bool] = []
+        f.system.beforeScan = { scans += 1 }
+        f.system.probeFreshMenuBarClient = { _ in probes += 1; return true }
+        f.system.recheckDeniedOwner = { _ in
+            rechecks += 1
+            // The targeted read succeeds once, but the inventory still returns apiDisabled.
+            return rechecks == 1 ? .readable : .stillDenied
+        }
+        f.model.onReconnectMenuBarClient = { showSettings, _ in handoffs.append(showSettings); return true }
+        for _ in 0..<3 { await f.refresh() }
+        await f.model.waitForTestingOperations()
+        XCTAssertEqual(scans, 4)
+        XCTAssertEqual(probes, 1)
+        XCTAssertEqual(rechecks, 1)
+        for _ in 0..<3 { await f.refresh() }
+        XCTAssertEqual(scans, 7)
+        XCTAssertEqual(probes, 1)
+        XCTAssertEqual(rechecks, 1)
+        XCTAssertTrue(handoffs.isEmpty)
+        XCTAssertFalse(f.model.isReconnectingMenuBarClient)
+        XCTAssertNil(f.defaults.string(forKey: "menuBarClientRecoveryBoot.v1"))
+
+        f.model.settingsVisible = true
+        let row = try XCTUnwrap(f.model.managementItems.first)
+        XCTAssertTrue(f.model.trayDiscoveryConnectionFailed(id: row.id))
+        f.model.reconnectMenuBarClient(id: row.id)
+        await f.model.waitForTestingOperations()
+        XCTAssertEqual(scans, 7)
+        XCTAssertEqual(probes, 2)
+        XCTAssertEqual(rechecks, 2)
+        XCTAssertEqual(handoffs, [true])
+        XCTAssertEqual(f.defaults.string(forKey: "menuBarClientRecoveryBoot.v1"), f.system.clientRecoveryBootIdentifier)
+    }
+
+    @MainActor
+    func testUnconfirmedLocalReadBoundsAutomaticChecksAndAllowsManualRetry() async throws {
+        let f = try Fixture()
+        defer { f.dispose() }
+        let key = "menuBarClientRecoveryBoot.v1"
+        f.defaults.set("previous-boot", forKey: key)
+        var probes = 0
+        var rechecks = 0
+        var scans = 0
+        var handoffs: [Bool] = []
+        f.system.beforeScan = { scans += 1 }
+        f.system.probeFreshMenuBarClient = { _ in probes += 1; return true }
+        f.system.recheckDeniedOwner = { _ in
+            rechecks += 1
+            return rechecks == 1 ? .unconfirmed : .stillDenied
+        }
+        f.model.onReconnectMenuBarClient = { showSettings, _ in handoffs.append(showSettings); return true }
+        for _ in 0..<8 { await f.refresh() }
+        XCTAssertEqual(scans, 8)
+        XCTAssertEqual(probes, 1)
+        XCTAssertEqual(rechecks, 1)
+        XCTAssertTrue(handoffs.isEmpty)
+        XCTAssertEqual(f.defaults.string(forKey: key), "previous-boot")
+        XCTAssertFalse(f.model.isReconnectingMenuBarClient)
+
+        f.model.settingsVisible = true
+        let row = try XCTUnwrap(f.model.managementItems.first)
+        XCTAssertTrue(f.model.trayDiscoveryConnectionFailed(id: row.id))
+        f.model.reconnectMenuBarClient(id: row.id)
+        await f.model.waitForTestingOperations()
+        XCTAssertEqual(probes, 2)
+        XCTAssertEqual(rechecks, 2)
+        XCTAssertEqual(handoffs, [true])
+        XCTAssertEqual(f.defaults.string(forKey: key), f.system.clientRecoveryBootIdentifier)
+    }
+
+    @MainActor
+    func testLockOrOwnerReplacementDuringLocalRecheckInvalidatesRefreshAndRelaunch() async throws {
+        for locks in [false, true] {
+            for readable in [false, true] {
+                let f = try Fixture()
+                defer { f.dispose() }
+                var rechecks = 0
+                var scans = 0
+                f.system.beforeScan = { scans += 1 }
+                f.system.probeFreshMenuBarClient = { _ in true }
+                f.system.recheckDeniedOwner = { owner in
+                    rechecks += 1
+                    await Task.yield()
+                    if locks {
+                        f.model.setDesktopSessionAvailableForTesting(false)
+                    } else {
+                        f.system.identities["owner"] = .init(id: "owner", pid: owner.pid,
+                            bundleIdentifier: owner.bundleIdentifier, launchTime: owner.launchTime + 1)
+                    }
+                    return readable ? .readable : .stillDenied
+                }
+                f.model.onReconnectMenuBarClient = { _, _ in
+                    XCTFail("A stale local read cannot authorize a relaunch")
+                    return true
+                }
+                for _ in 0..<3 { await f.refresh() }
+                XCTAssertEqual(rechecks, 1)
+                XCTAssertEqual(scans, 3)
+                XCTAssertFalse(f.model.isReconnectingMenuBarClient)
+                XCTAssertNil(f.defaults.string(forKey: "menuBarClientRecoveryBoot.v1"))
+            }
         }
     }
 
@@ -625,7 +860,9 @@ final class MenuBarClientRecoveryIntegrationTests: XCTestCase {
         func dispose() {
             system.beforeRestore = nil
             system.beforeScan = nil
+            system.ownerTrustAllowsProbe = { _ in true }
             system.probeFreshMenuBarClient = nil
+            system.recheckDeniedOwner = { _ in .stillDenied }
             model.onReconnectMenuBarClient = nil
             model.stop()
             defaults.removePersistentDomain(forName: suite)

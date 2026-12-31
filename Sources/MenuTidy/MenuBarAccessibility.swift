@@ -411,7 +411,8 @@ actor MenuBarAccessibility {
               retainHiddenIDs: Set<String> = [],
               hiddenApplicationBundles: Set<String> = [],
               enumerationOwners: [MenuBarOwner]? = nil) throws -> [MenuBarItemSnapshot] {
-        guard AXIsProcessTrusted() else {
+        let generalTrustAtScanStart = AXIsProcessTrusted()
+        guard generalTrustAtScanStart else {
             systemModuleContinuity.removeAll()
             nativeSystemVisibilityIdentities.removeAll()
             throw MenuBarAccessError.permission
@@ -450,6 +451,7 @@ actor MenuBarAccessibility {
         var candidates: [Candidate] = []
         var totalBudget = 2500
         var scannedOwners = 0
+        var deniedExtrasReads = 0
         func scanTimeout() -> MenuBarAccessError {
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - scanStartedAt)
             if scanReadBudget?.isExpired(at: ProcessInfo.processInfo.systemUptime) == true {
@@ -470,7 +472,10 @@ actor MenuBarAccessibility {
             let application = AXUIElementCreateApplication(owner.pid)
             AXUIElementSetMessagingTimeout(application, 0.12)
             let (extrasResult, extrasValue) = copyAttribute(application, kAXExtrasMenuBarAttribute)
-            if extrasResult == .apiDisabled { scanDisabledOwnerPIDs.insert(owner.pid) }
+            if extrasResult == .apiDisabled {
+                deniedExtrasReads += 1
+                scanDisabledOwnerPIDs.insert(owner.pid)
+            }
             if owner.pid == ProcessInfo.processInfo.processIdentifier {
                 let elementPresent = element(extrasValue) != nil
                 Self.logger.notice("ownExtras pid=\(owner.pid) axError=\(extrasResult.rawValue) elementPresent=\(elementPresent)")
@@ -776,8 +781,11 @@ actor MenuBarAccessibility {
         lastOwnerReadFailures = scanDisabledOwnerPIDs.compactMap { pid in
             ownersByPID[pid].map { MenuBarOwnerReadFailure(owner: $0, error: AXError.apiDisabled.rawValue) }
         }
+        if !lastOwnerReadFailures.isEmpty {
+            Self.logger.notice("scanReadDenials scannedOwners=\(scannedOwners) deniedExtrasReads=\(deniedExtrasReads) deniedOwners=\(self.lastOwnerReadFailures.count)")
+        }
         for failure in lastOwnerReadFailures {
-            Self.logger.notice("scanOwnerReadFailure ownerPID=\(failure.owner.pid) axError=\(failure.error) globalPermissionGranted=true")
+            Self.logger.notice("scanOwnerReadFailure ownerPID=\(failure.owner.pid) axError=\(failure.error) generalTrustAtScanStart=\(generalTrustAtScanStart)")
         }
         var observed: [MenuBarItemSnapshot] = []
         for candidate in unique {
@@ -788,12 +796,82 @@ actor MenuBarAccessibility {
                 }
             }
         }
-        var result = retainedSnapshots
+        // Never report a stale application node as a successful read after
+        // this exact owner rejected access. Fresh host bindings below win.
+        var result = retainedSnapshots.filter { _, snapshot in
+            !scanDisabledOwnerPIDs.contains(snapshot.processIdentifier) ||
+                !hiddenApplicationBundles.contains(snapshot.bundleIdentifier ?? "")
+        }
         for snapshot in observed { result[snapshot.id] = snapshot }
         return result.values.sorted { $0.frame.minX < $1.frame.minX }
     }
 
     func ownerReadFailures() -> [MenuBarOwnerReadFailure] { lastOwnerReadFailures }
+
+    func ownerTrustAllowsProbe(_ owner: MenuBarClientRecoveryPolicy.Owner) -> Bool {
+        guard !Task.isCancelled, owner.isValid else { return false }
+        let trust = MenuBarAccessibilityTrust.read(bundleIdentifier: owner.bundleIdentifier)
+        if !trust.permitsRecheck {
+            Self.logger.notice("menuBarClientRecovery probeSkipped=true reason=trust general=\(trust.general)")
+        }
+        return trust.permitsRecheck
+    }
+
+    /// Re-read only the independently confirmed owner, on the original AX
+    /// client. Keep this request out of the scanner's budget and inventory.
+    func recheckDeniedOwner(_ owner: MenuBarClientRecoveryPolicy.Owner) -> MenuBarDeniedOwnerCheck {
+        guard owner.isValid, owner.pid != ProcessInfo.processInfo.processIdentifier, !Task.isCancelled else {
+            return .unconfirmed
+        }
+        let budget = AccessibilityScanBudget(startedAt: ProcessInfo.processInfo.systemUptime, duration: 0.5)
+        func ownerCurrent() -> Bool {
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: owner.bundleIdentifier)
+                .filter { !$0.isTerminated && $0.bundleIdentifier == owner.bundleIdentifier }
+            guard apps.count == 1, let app = apps.first, app.processIdentifier == owner.pid else { return false }
+            return MenuBarProcessIdentity.launchTime(for: app) == owner.launchTime
+        }
+        func prepare(_ node: AXUIElement) -> Bool {
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(node, &pid) == .success, pid == owner.pid,
+                  let timeout = budget.timeout(at: ProcessInfo.processInfo.systemUptime,
+                                               cancelled: Task.isCancelled) else { return false }
+            return AXUIElementSetMessagingTimeout(node, Float(timeout)) == .success
+        }
+        guard ownerCurrent(), budget.canPublish(at: ProcessInfo.processInfo.systemUptime,
+                                                cancelled: Task.isCancelled) else { return .unconfirmed }
+        var trust = MenuBarAccessibilityTrust.read(bundleIdentifier: owner.bundleIdentifier)
+        var extrasError: AXError?
+        var childrenError: AXError?
+        if trust.permitsRecheck {
+            let application = AXUIElementCreateApplication(owner.pid)
+            if prepare(application) {
+                var value: CFTypeRef?
+                extrasError = AXUIElementCopyAttributeValue(application, kAXExtrasMenuBarAttribute as CFString, &value)
+                if extrasError == .success, let extras = element(value), prepare(extras) {
+                    var children: CFTypeRef?
+                    let error = AXUIElementCopyAttributeValue(extras, kAXChildrenAttribute as CFString, &children)
+                    if error != .success {
+                        childrenError = error
+                    } else if let children, CFGetTypeID(children) == CFArrayGetTypeID() {
+                        childrenError = .success
+                    }
+                }
+            }
+            // A revoke during an AX message can itself cause apiDisabled.
+            if budget.canPublish(at: ProcessInfo.processInfo.systemUptime, cancelled: Task.isCancelled) {
+                trust = MenuBarAccessibilityTrust.read(bundleIdentifier: owner.bundleIdentifier)
+            }
+        }
+        let result = MenuBarDeniedOwnerCheck.evaluate(trust: trust, ownerCurrent: ownerCurrent(),
+            withinBudget: !budget.isExpired(at: ProcessInfo.processInfo.systemUptime), cancelled: Task.isCancelled,
+            extras: extrasError, children: childrenError)
+        let all = trust.allApplications.map { String($0) } ?? "unknown"
+        let target = trust.target.map { String($0) } ?? "unknown"
+        let rootRead = extrasError.map { String($0.rawValue) } ?? "unknown"
+        let childRead = childrenError.map { String($0.rawValue) } ?? "unknown"
+        Self.logger.notice("menuBarClientRecovery ownerRecheck=\(result.rawValue, privacy: .public) general=\(trust.general) allApplications=\(all, privacy: .public) target=\(target, privacy: .public) extras=\(rootRead, privacy: .public) children=\(childRead, privacy: .public)")
+        return result
+    }
 
     /// Diagnose stable-key collisions using only already-read structural data.
     /// Bucket ordinals are local to this scan: never log names, real identifiers,

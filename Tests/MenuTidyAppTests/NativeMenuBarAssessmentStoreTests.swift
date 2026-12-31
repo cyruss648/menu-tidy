@@ -414,6 +414,41 @@ final class NativeMenuBarAssessmentStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testPartialReleaseSettlesFromSuccessfulCommitAndLeavesOtherBundlesHidden() async throws {
+        for succeeds in [true, false] {
+            let backend = Backend()
+            let store = backend.store()
+            defer { store.restoreAll() }
+            try await backend.hideBoth(in: store)
+            XCTAssertNil(store.lastPartialReleaseUptime)
+            backend.automatic = false
+            store.syncDesiredHiddenBundles([backend.b])
+            try await backend.waitForRequestCount(2)
+            XCTAssertNil(store.lastPartialReleaseUptime)
+            XCTAssertFalse(store.isAllowed(bundle: backend.a))
+            XCTAssertFalse(store.isAllowed(bundle: backend.b))
+            let before = ProcessInfo.processInfo.systemUptime
+            if !succeeds { backend.nextError = .rejected }
+            backend.finish(1)
+            if succeeds {
+                try await store.waitForPendingActivation()
+                let commit = try XCTUnwrap(store.lastPartialReleaseUptime)
+                XCTAssertGreaterThanOrEqual(commit, before)
+                XCTAssertTrue(store.isAllowed(bundle: backend.a))
+                XCTAssertEqual(MenuTidyModel.startupSettleRemaining(committedAt: commit, now: commit), 1.25)
+                XCTAssertEqual(MenuTidyModel.startupSettleRemaining(committedAt: commit, now: commit + 1), 0.25)
+                XCTAssertEqual(MenuTidyModel.startupSettleRemaining(committedAt: commit, now: commit + 2), 0)
+            } else {
+                try await backend.expectRejection(in: store)
+                XCTAssertNil(store.lastPartialReleaseUptime)
+                XCTAssertFalse(store.isAllowed(bundle: backend.a))
+            }
+            XCTAssertFalse(store.isAllowed(bundle: backend.b))
+            XCTAssertEqual(backend.maxPending, 1)
+        }
+    }
+
+    @MainActor
     func testRestoreAndExplicitShowAdmitAXOnlyOwnerWithoutExposingSibling() async throws {
         for direct in [false, true] {
             let backend = Backend()
