@@ -331,6 +331,132 @@ final class NativeTrayIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testRefusedRelaunchReconfirmsVisibleAndHiddenChoicesWithoutRetryingRejectedItem() async throws {
+        let suite = "dev.hdh.MenuTidy.tests.refused-relaunch-visibility.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "hasCompletedSetup")
+        defaults.set(false, forKey: "startupApplyPending")
+        defaults.set(false, forKey: "periodicApplyPending")
+        let visibleBundle = "org.example.ConfirmedVisible"
+        let rejectedBundle = "org.example.RejectedHide"
+        let visible = ItemRule(id: "session:visible", name: "Visible", bundleIdentifier: visibleBundle, visibility: .visible)
+        let hidden = rule("session:hidden", .collapsible, name: "Hidden")
+        let rejected = ItemRule(id: "session:rejected", name: "Rejected", bundleIdentifier: rejectedBundle, visibility: .alwaysHidden)
+        let saved = NativeTrayChoices(existing: [visibleBundle: .visible, bundle: .collapsible, rejectedBundle: .alwaysHidden])
+        defaults.set(try JSONEncoder().encode(saved), forKey: "nativeTrayChoices.v1")
+        let system = environment([visible, hidden, rejected])
+        system.beforeVisibilityReadForItem = { id in
+            if id == rejected.id { throw MenuBarAccessError.rejected }
+        }
+        let model = MenuTidyModel(testing: system, defaults: defaults)
+        defer { model.stop() }
+
+        // Discovery records all three attempts. The unmanaged visible item
+        // receives positive evidence without a native target or a write.
+        model.refreshMenuItems()
+        await model.waitForTestingOperations()
+        let initialWrites = [bundle: true, rejectedBundle: true]
+        XCTAssertEqual(system.visibilityBatches, [initialWrites])
+        XCTAssertEqual(system.managedBundles, [bundle])
+        XCTAssertEqual(system.restoredBundles, [rejectedBundle])
+        XCTAssertEqual(model.managementItems.filter(\.isPending).map(\.id), [rejected.id])
+        XCTAssertNotNil(model.trayPlacementFailure(id: rejected.id))
+
+        // After this point an accidental retry would succeed and hide the failure.
+        system.beforeVisibilityReadForItem = nil
+        var commits = 0
+        let canTerminate = await model.prepareForTermination(commitRelaunch: {
+            commits += 1
+            XCTAssertTrue(system.managedBundles.isEmpty)
+            XCTAssertEqual(system.restoredBundles, [rejectedBundle, self.bundle])
+            XCTAssertEqual(system.allowed[self.bundle], true)
+            return false
+        })
+        XCTAssertEqual(commits, 1)
+        XCTAssertFalse(canTerminate)
+        await model.waitForTestingOperations()
+        XCTAssertFalse(try XCTUnwrap(model.managementItems.first { $0.id == visible.id }).isPending,
+                       "An unmanaged visible choice must not lose its confirmation when the helper fails")
+        XCTAssertFalse(try XCTUnwrap(model.managementItems.first { $0.id == hidden.id }).isPending)
+        XCTAssertEqual(system.managedBundles, [bundle])
+        XCTAssertEqual(system.allowed[bundle], false)
+        XCTAssertEqual(system.visibilityBatches, [initialWrites, [bundle: true]])
+
+        model.refreshMenuItems()
+        await model.waitForTestingOperations()
+        XCTAssertEqual(system.visibilityBatches, [initialWrites, [bundle: true]])
+        XCTAssertEqual(model.managementItems.filter(\.isPending).map(\.id), [rejected.id])
+        XCTAssertNotNil(model.trayPlacementFailure(id: rejected.id))
+        XCTAssertEqual(try choices(defaults), saved)
+
+        model.retryTrayPlacement(id: rejected.id)
+        await model.waitForTestingOperations()
+        XCTAssertEqual(system.visibilityBatches, [initialWrites, [bundle: true], [rejectedBundle: true]])
+        XCTAssertNil(model.trayPlacementFailure(id: rejected.id))
+        XCTAssertEqual(model.trayPlacementOutstandingCount, 0)
+    }
+
+    @MainActor
+    func testRefusedRelaunchDoesNotReplayFailedEditForPreviouslyConfirmedSource() async throws {
+        let suite = "dev.hdh.MenuTidy.tests.refused-relaunch-edit.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "hasCompletedSetup")
+        defaults.set(false, forKey: "startupApplyPending")
+        defaults.set(false, forKey: "periodicApplyPending")
+        func savedDrafts() throws -> [PendingDraftRecord] {
+            let data = try XCTUnwrap(defaults.data(forKey: "itemDrafts.v1"))
+            return try JSONDecoder().decode(PendingDraftStore.self, from: data).records
+        }
+
+        let source = rule("session:edited", .collapsible)
+        let system = environment([source])
+        let model = MenuTidyModel(testing: system, defaults: defaults)
+        defer { model.stop() }
+        model.requestTrayPlacement(id: source.id, group: .collapsible)
+        await model.waitForTestingOperations()
+        XCTAssertEqual(system.managedBundles, [bundle])
+        XCTAssertEqual(model.trayPlacementOutstandingCount, 0)
+        XCTAssertEqual(try choices(defaults).group(bundle: bundle), .collapsible)
+        XCTAssertTrue(try savedDrafts().isEmpty)
+
+        // Both scans fail before publishing. The owner and source ID still
+        // match the old confirmation, but the latest edit has never succeeded.
+        var failedScans = 0
+        system.beforeScan = {
+            failedScans += 1
+            throw MenuBarAccessError.rejected
+        }
+        model.requestTrayPlacement(id: source.id, group: .alwaysHidden)
+        await model.waitForTestingOperations()
+        system.beforeScan = nil
+        XCTAssertEqual(failedScans, 2)
+        XCTAssertEqual(system.visibilityBatches, [[bundle: true]])
+        XCTAssertNotNil(model.trayPlacementFailure(id: source.id))
+        let failedDrafts = try savedDrafts()
+        XCTAssertEqual(failedDrafts.map(\.rule), [rule(source.id, .alwaysHidden)])
+
+        let canTerminate = await model.prepareForTermination(commitRelaunch: { false })
+        XCTAssertFalse(canTerminate)
+        await model.waitForTestingOperations()
+        XCTAssertEqual(system.restoredBundles, [bundle])
+        XCTAssertEqual(system.visibilityBatches, [[bundle: true]], "The earlier confirmation cannot authorize the failed edit")
+        XCTAssertEqual(try choices(defaults).group(bundle: bundle), .alwaysHidden)
+        XCTAssertEqual(try savedDrafts(), failedDrafts)
+        XCTAssertEqual(model.trayRetryCount, 1)
+        XCTAssertNotNil(model.trayPlacementFailure(id: source.id))
+
+        model.retryTrayPlacement(id: source.id)
+        await model.waitForTestingOperations()
+        XCTAssertEqual(system.visibilityBatches, [[bundle: true], [bundle: true]])
+        XCTAssertEqual(model.trayPlacementGroup(id: source.id), .alwaysHidden)
+        XCTAssertNil(model.trayPlacementFailure(id: source.id))
+        XCTAssertEqual(model.trayPlacementOutstandingCount, 0)
+        XCTAssertTrue(try savedDrafts().isEmpty)
+    }
+
+    @MainActor
     func testDisplayChangeDuringReconnectSchedulesRecoveryAndRetries() async throws {
         let suite = "dev.hdh.MenuTidy.tests.display-reconnect.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

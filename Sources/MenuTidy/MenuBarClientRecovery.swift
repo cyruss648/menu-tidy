@@ -52,6 +52,23 @@ enum MenuBarClientRecovery {
         child.standardError = FileHandle.nullDevice
         do { try child.run(); return true } catch { return false }
     }
+
+    /// A late wake-up or a slow identity lookup must not turn an expired
+    /// handoff into a relaunch after a later, unrelated quit.
+    static func waitForPreviousExit(
+        hasEnded: () -> Bool,
+        uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        runLoop: (TimeInterval) -> Void = { RunLoop.main.run(until: Date(timeIntervalSinceNow: $0)) }
+    ) -> Bool {
+        let deadline = uptime() + 20
+        while uptime() < deadline {
+            if hasEnded() { return uptime() < deadline }
+            let remaining = deadline - uptime()
+            guard remaining > 0 else { return false }
+            runLoop(min(0.05, remaining))
+        }
+        return false
+    }
 }
 
 /// The helper never terminates another process. A refused or incomplete normal
@@ -72,17 +89,16 @@ func relaunchMenuTidyAfterExit(pid: pid_t, launchTime: TimeInterval, showSetting
     } else if !MenuBarProcessIdentity.hasEnded(pid: pid, bundleIdentifier: bundle, launchTime: launchTime) {
         return
     }
-    let deadline = ProcessInfo.processInfo.systemUptime + 20
-    while !MenuBarProcessIdentity.hasEnded(pid: pid, bundleIdentifier: bundle, launchTime: launchTime) {
-        guard ProcessInfo.processInfo.systemUptime < deadline else { return }
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
-    }
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.createsNewApplicationInstance = true
     configuration.activates = showSettings
     configuration.arguments = showSettings ? ["--settings"] : []
     let completion = RelaunchOpenCompletion()
-    NSWorkspace.shared.openApplication(at: ownURL, configuration: configuration) { _, _ in
+    let workspace = NSWorkspace.shared
+    guard MenuBarClientRecovery.waitForPreviousExit(hasEnded: {
+        MenuBarProcessIdentity.hasEnded(pid: pid, bundleIdentifier: bundle, launchTime: launchTime)
+    }) else { return }
+    workspace.openApplication(at: ownURL, configuration: configuration) { _, _ in
         Task { @MainActor in completion.completed = true }
     }
     let openDeadline = ProcessInfo.processInfo.systemUptime + 5

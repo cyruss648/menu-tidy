@@ -19,6 +19,7 @@ final class MenuTidyTestEnvironment {
     /// Display metadata from NSWorkspace, independent of screenshot permission.
     var applicationIcons: [String: NSImage] = [:]
     var screenCaptureGranted = false
+    var accessibilityGranted = true
     var visibilityBatches: [[String: Bool]] = []
     var hiddenBundles: [String] = []
     var restoredBundles: [String] = []

@@ -4,6 +4,15 @@ English summaries of the bundled release history. Full implementation details an
 
 ## [Unreleased]
 
+## [0.7.40] - 2026-12-31
+
+- Fixed a hang during automatic reconnection after login that could leave icons stuck on “Checking…” and prevent a refresh from stopping. Menu Tidy now finishes restoring icon visibility before scheduling a relaunch.
+- Only the icon being checked shows “Checking…”. Reconnect is disabled during a refresh. Locking the screen, revoking Accessibility access or restarting the target app invalidates the previous check.
+- If an app already has an icon, read failures from its other processes no longer cause repeated checks. If several apps are affected and the relaunch fails, you can retry manually. Pending choices and drafts are preserved.
+- Cancelling reconnection after icon restoration no longer pauses a downloaded update awaiting idle installation.
+
+Upgrading preserves categories and drafts and requires no new permissions. This version uses the project's self-signed certificate and is not notarized by Apple.
+
 ## [0.7.39] - 2026-12-15
 
 - Fixed hidden icons reappearing on macOS 27 when apps start and quit frequently. A temporary loss of process information or the launch of a helper no longer exposes existing icons. Menu Tidy still discovers new icons when an app restarts.

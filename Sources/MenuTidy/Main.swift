@@ -62,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private let appPreferences = AppPreferences.shared
     private var settingsReleaseTask: Task<Void, Never>?
     private var terminationTask: Task<Void, Never>?
+    private var pendingRelaunch: (() -> Bool)?
     private var preferencesObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -78,7 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
         let model = MenuTidyModel()
-        self.model = model
+        connectModel(model, scheduleRelaunch: MenuBarClientRecovery.scheduleRelaunch)
         updates = UpdateController(model: model, enabled: !CommandLine.arguments.contains("--demo-items") && !model.isUIPreview)
         configureMainMenu()
         preferencesObserver = NotificationCenter.default.addObserver(
@@ -93,16 +94,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             self, selector: #selector(systemAppearanceChanged),
             name: Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
         model.onShowSettings = { [weak self] in self?.showSettings() }
-        model.onReconnectMenuBarClient = { [weak self] showSettings in
-            guard let self, self.terminationTask == nil,
-                  MenuBarClientRecovery.scheduleRelaunch(showSettings: showSettings) else { return false }
-            NSApp.terminate(nil)
-            return true
-        }
         model.onMemoryPressure = { [weak self] in self?.releaseClosedSettingsContent() }
         model.start()
         if !model.hasCompletedSetup || !model.accessibilityGranted || CommandLine.arguments.contains("--settings") || CommandLine.arguments.contains("--demo-items") || model.isUIPreview {
             showSettings()
+        }
+    }
+
+    func connectModel(_ model: MenuTidyModel, scheduleRelaunch: @escaping (Bool) -> Bool) {
+        self.model = model
+        model.onReconnectMenuBarClient = { [weak self] showSettings, stillValid in
+            guard let self, self.terminationTask == nil, self.pendingRelaunch == nil else { return false }
+            // The helper's 20 seconds must begin only after restoration succeeds.
+            // AppKit returns from terminate only when the quit did not complete.
+            self.pendingRelaunch = { [weak self] in
+                guard stillValid() else {
+                    self?.lifecycleLogger.notice("menuBarClientRecovery handoffCancelled=true reason=stale")
+                    return false
+                }
+                let started = scheduleRelaunch(showSettings)
+                self?.lifecycleLogger.notice("menuBarClientRecovery helperStarted=\(started) showSettings=\(showSettings)")
+                return started
+            }
+            defer { self.pendingRelaunch = nil }
+            NSApp.terminate(nil)
+            return false
         }
     }
 
@@ -204,7 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         logLifecycle("applicationShouldTerminate")
-        if model?.requiresTerminationCleanup == true {
+        if model?.requiresTerminationCleanup == true || pendingRelaunch != nil {
             if terminationTask == nil {
                 terminationTask = Task { [weak self] in
                     guard let self else { sender.reply(toApplicationShouldTerminate: false); return }
@@ -213,7 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         sender.reply(toApplicationShouldTerminate: true)
                         return
                     }
-                    let canTerminate = await model.prepareForTermination()
+                    let canTerminate = await model.prepareForTermination(commitRelaunch: self.pendingRelaunch)
                     self.terminationTask = nil
                     if !canTerminate { self.updates?.installationTerminationWasCancelled() }
                     sender.reply(toApplicationShouldTerminate: canTerminate)

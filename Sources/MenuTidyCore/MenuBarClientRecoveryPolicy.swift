@@ -43,8 +43,12 @@ public struct MenuBarClientRecoveryPolicy: Sendable {
     public func hasDisabledConnection(_ owner: Owner) -> Bool { failures[owner] != nil }
 
     public var nextAutomaticCandidate: Owner? {
-        failures.keys.filter { failures[$0] == 3 && !checked.contains($0) }
-            .sorted { $0.pid < $1.pid }.first
+        // The fresh client requires a unique owner per bundle. Ambiguous
+        // siblings must not block an unrelated, verifiable application.
+        Dictionary(grouping: failures.keys, by: \.bundleIdentifier).values
+            .compactMap { $0.count == 1 ? $0.first : nil }
+            .filter { failures[$0] == 3 && !checked.contains($0) }
+            .min { $0.pid < $1.pid }
     }
 
     public mutating func markChecked(_ owner: Owner) { checked.insert(owner) }

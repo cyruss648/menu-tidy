@@ -93,11 +93,28 @@ final class ReadyUpdateInstallerTests: XCTestCase {
         installer.stage { calls += 1 }
         installer.updateAutomaticInstallation(enabled: true) { true }
         try await waitFor { calls == 1 }
-        installer.terminationWasCancelled()
+        XCTAssertTrue(installer.terminationWasCancelled(recoveryFailed: false))
         for _ in 0..<5 { installer.updateAutomaticInstallation(enabled: true) { true } }
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(calls, 1)
         XCTAssertTrue(installer.hasUpdate)
+        XCTAssertTrue(installer.install())
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testOnlyFailedRestorationCanPauseAStagedUpdateBeforeInstallation() async throws {
+        var calls = 0
+        let installer = ReadyUpdateInstaller(idleDelay: .milliseconds(20)) {}
+        XCTAssertFalse(installer.terminationWasCancelled(recoveryFailed: true))
+        installer.stage { calls += 1 }
+        installer.updateAutomaticInstallation(enabled: true) { true }
+        XCTAssertFalse(installer.terminationWasCancelled(recoveryFailed: false))
+        try await waitFor { calls == 1 }
+        installer.stage { calls += 1 }
+        installer.updateAutomaticInstallation(enabled: true) { true }
+        XCTAssertTrue(installer.terminationWasCancelled(recoveryFailed: true))
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(calls, 1)
         XCTAssertTrue(installer.install())
         XCTAssertEqual(calls, 2)
     }

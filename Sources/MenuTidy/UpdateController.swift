@@ -147,10 +147,12 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate {
     }
 
     func installationTerminationWasCancelled() {
-        guard readyInstaller.hasUpdate else { return }
+        let recoveryFailed = model?.positionRecoveryMessage != nil
+        guard readyInstaller.terminationWasCancelled(recoveryFailed: recoveryFailed) else { return }
         automaticInstallationPaused = true
-        readyInstaller.terminationWasCancelled()
-        issue = LocalizedMessage("退出前恢复尚未完成，自动安装已暂停。请完成图标恢复后点击“安装并重新打开”。")
+        if recoveryFailed {
+            issue = LocalizedMessage("退出前恢复尚未完成，自动安装已暂停。请完成图标恢复后点击“安装并重新打开”。")
+        }
         statusMessage = LocalizedMessage("更新已准备好，安装已暂停")
         refreshState()
     }

@@ -431,7 +431,7 @@ final class LaunchDiscoveryIntegrationTests: XCTestCase {
             f.system.runningBundles = [f.bundle]
             f.system.ownerReadFailures = [MenuBarOwnerReadFailure(owner: f.owner, error: AXError.noValue.rawValue)]
             let choice = f.defaults.data(forKey: "nativeTrayChoices.v1")
-            f.model.onReconnectMenuBarClient = { _ in
+            f.model.onReconnectMenuBarClient = { _, _ in
                 XCTFail("Ordinary icon absence must not restart Menu Tidy")
                 return true
             }
@@ -864,6 +864,36 @@ final class LaunchDiscoveryIntegrationTests: XCTestCase {
         XCTAssertNotNil(fixture.system.maintenanceTimer)
         try await fixture.drainDisplayAssessmentReassertions()
         XCTAssertNil(fixture.system.maintenanceTimer)
+    }
+
+    @MainActor
+    func testPendingDisplayReassertionCannotRehideAfterAccessIsRevoked() async throws {
+        let fixture = try Fixture()
+        defer { fixture.dispose() }
+        fixture.system.nativeAssessmentAuthoritative = true
+        fixture.system.runningBundles = [fixture.bundle]
+        fixture.system.snapshots = [fixture.snapshot]
+        fixture.model.screenLayoutDidChange()
+        try await fixture.fire(102)
+        XCTAssertEqual(fixture.system.displayAssessmentRefreshes, 1)
+
+        fixture.system.accessibilityGranted = false
+        fixture.model.refreshPermissions()
+        let accepted = await fixture.model.prepareForTermination(commitRelaunch: { false })
+        XCTAssertFalse(accepted)
+        XCTAssertFalse(fixture.model.accessibilityGranted)
+        XCTAssertTrue(fixture.system.managedBundles.isEmpty)
+        try await fixture.drainDisplayAssessmentReassertions()
+        XCTAssertEqual(fixture.system.displayAssessmentRefreshes, 1)
+        XCTAssertTrue(fixture.system.managedBundles.isEmpty)
+        XCTAssertNil(fixture.system.maintenanceTimer)
+
+        fixture.system.accessibilityGranted = true
+        fixture.model.refreshPermissions()
+        fixture.model.screenLayoutDidChange()
+        try await fixture.fire(fixture.system.uptime + 2)
+        XCTAssertEqual(fixture.system.displayAssessmentRefreshes, 2)
+        XCTAssertEqual(fixture.system.managedBundles, [fixture.bundle])
     }
 
     @MainActor

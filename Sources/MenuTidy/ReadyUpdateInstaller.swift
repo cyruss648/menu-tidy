@@ -51,10 +51,14 @@ final class ReadyUpdateInstaller {
         return true
     }
 
-    func terminationWasCancelled() {
+    /// A stale reconnect or a refused helper can cancel a quit after the
+    /// icons are restored. An unrelated staged update can still run on idle.
+    func terminationWasCancelled(recoveryFailed: Bool) -> Bool {
+        guard hasUpdate, isInstalling || recoveryFailed else { return false }
         cancelIdleWait()
         isInstalling = false
         // Keep the handler for a user retry; model changes must not form a quit loop.
+        return true
     }
 
     func clear() {

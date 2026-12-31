@@ -533,10 +533,10 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             ZStack {
                 if connectionFailed {
-                    Button(model.isReconnectingMenuBarClient ? copy("正在检查…") : copy("重新连接")) {
+                    Button(model.isCheckingMenuBarClient(id: item.id) ? copy("正在检查…") : copy("重新连接")) {
                         model.reconnectMenuBarClient(id: item.id)
                     }
-                    .disabled(trayControlsDisabled || model.isReconnectingMenuBarClient)
+                    .disabled(!model.canReconnectMenuBarClient)
                     .help(copy("检查独立读取连接；确认连接失效后，正常重新打开 Menu Tidy 并恢复已保存的分类。"))
                 } else if !pending && (message != nil || needsConfirmation) && item.canMove {
                     Button(retryTitle) { model.retryTrayPlacement(id: item.id) }
