@@ -6,21 +6,20 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <link>https://github.com/cyruss648/menu-tidy</link>
     <description>Menu Tidy application updates</description>
     <item>
-      <title>Menu Tidy 0.7.40</title>
-      <link>https://github.com/cyruss648/menu-tidy/releases/tag/v0.7.40</link>
-      <pubDate>Thu, 31 Dec 2026 04:01:41 +0000</pubDate>
-      <sparkle:version>117</sparkle:version>
-      <sparkle:shortVersionString>0.7.40</sparkle:shortVersionString>
+      <title>Menu Tidy 0.7.41</title>
+      <link>https://github.com/cyruss648/menu-tidy/releases/tag/v0.7.41</link>
+      <pubDate>Thu, 31 Dec 2026 06:42:32 +0000</pubDate>
+      <sparkle:version>118</sparkle:version>
+      <sparkle:shortVersionString>0.7.41</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>13.0.0</sparkle:minimumSystemVersion>
       <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-      <description sparkle:format="plain-text">## [0.7.40] - 2026-12-31
+      <description sparkle:format="plain-text">## [0.7.41] - 2026-12-31
 
-- 修复登录后自动重连可能卡在退出流程，导致图标长时间显示“正在检查”、刷新后无法停止的问题。Menu Tidy 会先恢复图标显示，确认完成后再重新打开。
-- 只有正在核验的图标会显示“正在检查”。刷新期间暂时禁用重连按钮。锁屏、撤销辅助功能权限或目标应用重启后，旧检查结果会失效。
-- 同一应用已有图标时，其他进程的读取错误不会再触发重复检查。多项同时异常且自动重开失败时，可手动重试，未完成的分类与草稿会保留。
-- 如果图标已恢复，取消重连不会再让已下载的更新暂停自动安装。
+- 减少登录后集中出现的辅助功能读取错误。在 macOS 27.3 及以上版本检测到桌面和菜单栏刚刚一起启动时，先应用已保存的隐藏选择，再合并首轮后台读取，最多等待 8 秒。主动打开托盘或刷新列表仍可立即读取。
+- 减少启动恢复期间图标短暂显示。已识别并确认隐藏的应用继续保持隐藏，只为尚未找到图标的应用重新查找来源。已保存的输入菜单在确认系统宿主后提前收起，正常退出时仍会还原。
+- 多个已分类应用同时拒绝读取时，启动重试会暂缓扫描无关进程。自动重开前会核对目标授权，并在独立检查成功后用原进程复读。读取已恢复时直接刷新，无法确认时保留手动重试。
 
-升级保留已有分类和草稿，无需新增权限。发行包使用项目自签名证书，未经 Apple 公证。
+升级保留已有分类和草稿，无需新增权限。系统在 Menu Tidy 启动前显示的图标仍可能短暂可见。发行包使用项目自签名证书，未经 Apple 公证。
 
 ### 软件内更新与首次安装
 
@@ -32,8 +31,8 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 
 ### 下载与验证
 
-Apple Silicon 下载 `Menu-Tidy-0.7.40-macos-arm64.zip`，
-Intel 下载 `Menu-Tidy-0.7.40-macos-x86_64.zip`。
+Apple Silicon 下载 `Menu-Tidy-0.7.41-macos-arm64.zip`，
+Intel 下载 `Menu-Tidy-0.7.41-macos-x86_64.zip`。
 同时下载对应 `.sha256`，在同一目录运行 `shasum -a 256 -c &lt;文件名&gt;.sha256`。
 退出旧实例后，将解压得到的 Menu Tidy.app 移到 /Applications，按界面引导授权辅助功能。
 macOS 27 的原生隐藏需点击「授权菜单栏显示设置…」，在系统选择器中确认已定位的精确偏好文件；
@@ -56,12 +55,12 @@ macOS 27 通过精确应用的原生显示开关隐藏普通应用图标；同�
 最低部署目标为 macOS 13；独立窗口捕获需要 macOS 14+，区域快照需要 macOS 15.2+。
 本机代表性应用的验证不等同于所有应用、旧系统或多显示器场景均兼容。
 
-[完整使用说明](https://github.com/cyruss648/menu-tidy/blob/v0.7.40/README.md) · [独立托盘与验收](https://github.com/cyruss648/menu-tidy/blob/v0.7.40/docs/TRAY-EXPERIENCE.md) · [原生隐藏验证](https://github.com/cyruss648/menu-tidy/blob/v0.7.40/docs/NATIVE-VISIBILITY-RESEARCH.md)
+[完整使用说明](https://github.com/cyruss648/menu-tidy/blob/v0.7.41/README.md) · [独立托盘与验收](https://github.com/cyruss648/menu-tidy/blob/v0.7.41/docs/TRAY-EXPERIENCE.md) · [原生隐藏验证](https://github.com/cyruss648/menu-tidy/blob/v0.7.41/docs/NATIVE-VISIBILITY-RESEARCH.md)
 </description>
-      <enclosure url="https://github.com/cyruss648/menu-tidy/releases/download/v0.7.40/Menu-Tidy-0.7.40-macos-arm64.zip" length="4126225" type="application/octet-stream" sparkle:edSignature="HMMhIsdre2nG7JtPLkuWedeMqo/NJDrcjQ8Ja93HgSQr6qNbFSW6tN24fWSw+vrrzGfk4FGN4/05qTAfK2f4Ag=="></enclosure>
+      <enclosure url="https://github.com/cyruss648/menu-tidy/releases/download/v0.7.41/Menu-Tidy-0.7.41-macos-arm64.zip" length="4170132" type="application/octet-stream" sparkle:edSignature="hzOcvKmZsiadhFp/3zvcJiOUmoZKKN4kLphoiZ6r87UulQ38Wt0LUepmYJjQbEKxd79C6mlewFJWTz860fAiCg=="></enclosure>
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: e5PgvzfbFqEqNHOa3xTobhcG3Iwg8NVu5h0V4KWcwBn9JulH3DZGmH8k36P38xkYBOTFm/3HXyKp2eeosJN7Cg==
-length: 5768
+edSignature: bF0e1Dn3TJj1HCn8rH+b82HgCH9PoRcvsLMHvvTQHX5CHfNg6URcYxL6mCzjeck/D9HM/ygJxXxVmAmCshi/Bg==
+length: 5937
 -->
